@@ -45,12 +45,14 @@ printf 'Preparing WordPress, WooCommerce, and ShopBridge...\n'
 "${compose_cmd[@]}" run --rm wpcli
 
 printf 'Installing official Plugin Check plugin...\n'
-"${compose_cmd[@]}" run --rm --entrypoint wp wpcli \
+"${compose_cmd[@]}" run --rm --entrypoint php wpcli \
+  -d memory_limit=512M /usr/local/bin/wp \
   plugin install plugin-check --activate --allow-root
 
 printf 'Running official WordPress Plugin Check...\n'
 plugin_check_output="$(mktemp)"
-if ! "${compose_cmd[@]}" run --rm --entrypoint wp wpcli \
+if ! "${compose_cmd[@]}" run --rm --entrypoint php wpcli \
+  -d memory_limit=512M /usr/local/bin/wp \
   plugin check agentcart-shopbridge --allow-root | tee "$plugin_check_output"; then
   rm -f "$plugin_check_output"
   exit 1

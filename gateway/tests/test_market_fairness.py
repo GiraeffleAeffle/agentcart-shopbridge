@@ -137,6 +137,97 @@ class MarketFairnessTests(unittest.TestCase):
             self.assertFalse(messages["allowed_claims"]["refund_executed"])
             self.assertFalse(messages["allowed_claims"]["money_returned"])
 
+    def test_delivery_tie_break_ignores_non_iso_label_gaming(self):
+        real_date = {"delivery_window": {"latest_date": "2026-12-15"}}
+        gamed_label = {"delivery_estimate": {"label": "ASAP"}}
+        invalid_date = {"delivery_window": {"latest_date": "0000-99-99"}}
+        self.assertLess(
+            direct.quote_latest_delivery_key(real_date),
+            direct.quote_latest_delivery_key(gamed_label),
+        )
+        self.assertEqual(direct.quote_latest_delivery_key(gamed_label), "9999-12-31")
+        self.assertEqual(direct.quote_latest_delivery_key(invalid_date), "9999-12-31")
+
+    def test_v2_category_sampling_interleaves_and_never_drops_later_alphabetical_categories(self):
+        rpc = direct.onchain_rpc
+        facets_addr = "0x" + "22" * 20
+        registry_addr = "0x" + "11" * 20
+        cat_a = "0x" + rpc.keccak256(b"organic").hex()
+        cat_b = "0x" + rpc.keccak256(b"organic-tea").hex()
+        cat_c = "0x" + rpc.keccak256(b"tea").hex()
+        buckets = {
+            cat_a: [f"0x{i:064x}" for i in range(1, 20)],
+            cat_b: [f"0x{i:064x}" for i in range(101, 120)],
+            cat_c: [f"0x{i:064x}" for i in range(201, 220)],
+        }
+        sel_indexed_count = "0x" + rpc.keccak256(b"indexedRecordCount()").hex()[:8]
+        sel_cat_count = "0x" + rpc.keccak256(b"categoryRecordCount(bytes32)").hex()[:8]
+        sel_cat_at = "0x" + rpc.keccak256(b"categoryRecordAt(bytes32,uint256)").hex()[:8]
+        sel_record = "0x" + rpc.keccak256(b"record(bytes32)").hex()[:8]
+        sel_uri = "0x" + rpc.keccak256(b"recordURI(bytes32)").hex()[:8]
+        sel_facet_state = "0x" + rpc.keccak256(b"facetState(bytes32)").hex()[:8]
+        sel_is_current = "0x" + rpc.keccak256(b"isCurrent(bytes32)").hex()[:8]
+
+        class StubClient:
+            def prefetch(self, calls):
+                pass
+            def call(self, method, params):
+                data = params[0]["data"]
+                sel = data[:10]
+                if sel == sel_indexed_count:
+                    return "0x" + (0).to_bytes(32, "big").hex()
+                if sel == sel_cat_count:
+                    cat = "0x" + data[10:74]
+                    return "0x" + len(buckets.get(cat, [])).to_bytes(32, "big").hex()
+                if sel == sel_cat_at:
+                    cat = "0x" + data[10:74]
+                    idx = int(data[74:138], 16)
+                    rid = buckets[cat][idx]
+                    return rid + (1).to_bytes(32, "big").hex()
+                if sel == sel_record:
+                    rid = "0x" + data[10:74]
+                    return "0x" + (
+                        bytes(12) + bytes.fromhex("33" * 20)
+                        + bytes.fromhex(rid[2:])
+                        + bytes.fromhex(rid[2:])
+                        + bytes(32 * 5)
+                        + (1).to_bytes(32, "big")
+                    ).hex()
+                if sel == sel_uri:
+                    encoded = b"https://shop.example/r.json"
+                    pad = (-len(encoded)) % 32
+                    return "0x" + ((32).to_bytes(32, "big") + len(encoded).to_bytes(32, "big") + encoded + bytes(pad)).hex()
+                if sel == sel_facet_state:
+                    rid = "0x" + data[10:74]
+                    return "0x" + (bytes.fromhex(rid[2:]) + bytes.fromhex("44" * 32) + (1).to_bytes(32, "big") + (1).to_bytes(32, "big")).hex()
+                if sel == sel_is_current:
+                    return "0x" + (1).to_bytes(32, "big").hex()
+                return "0x" + "00" * 32
+
+        deployment = rpc.RegistryDeployment(
+            registry_address=registry_addr,
+            discovery_facets_address=facets_addr,
+            registry_version=2,
+        )
+        logs, _, _, _ = rpc._v2_storage_candidates(
+            StubClient(),
+            deployment=deployment,
+            registry_address=registry_addr,
+            block_selector="0x1",
+            finalized_number=1,
+            finalized_hash="0x" + "55" * 32,
+            finalized_timestamp=1_700_000_000,
+            seed="fair-seed",
+            limit=12,
+            preferred_ids=set(),
+            preferred_domains=set(),
+            category_groups=[{cat_a, cat_b, cat_c}],
+        )
+        sampled_ids = {log["topics"][1] for log in logs}
+        self.assertTrue(sampled_ids.intersection(buckets[cat_a]))
+        self.assertTrue(sampled_ids.intersection(buckets[cat_b]))
+        self.assertTrue(sampled_ids.intersection(buckets[cat_c]), "alphabetically later category 'tea' was dropped")
+
 
 if __name__ == "__main__":
     unittest.main()

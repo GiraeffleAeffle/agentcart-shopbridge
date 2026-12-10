@@ -11,7 +11,7 @@ RUN apk del --no-network \
     nginx-module-image-filter \
     nginx-module-njs \
     nginx-module-xslt && \
-    apk add --no-cache brotli-libs=1.2.1-r0 nginx=1.30.7-r0
+    apk add --no-cache brotli-libs=1.2.1-r0 nginx=1.30.8-r2
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY nginx/ /etc/nginx/agentcart-site/
 COPY --from=build /out/ /srv/agentcart-site/

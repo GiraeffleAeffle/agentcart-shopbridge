@@ -42,7 +42,7 @@ async function fixture(t, mode) {
           `0x${payer.slice(2).padStart(64, '0')}`, `0x${recipient.slice(2).padStart(64, '0')}`],
           data: `0x${(15800000n).toString(16).padStart(64, '0')}`, blockNumber: '0x10', transactionHash: hash,
           transactionIndex: '0x0', blockHash: `0x${'c'.repeat(64)}`, logIndex: '0x0', removed: false }] };
-      return { jsonrpc: '2.0', id, result: method === 'eth_getTransactionReceipt' ? receipt : '0x10' };
+      return { jsonrpc: '2.0', id, result: method === 'eth_chainId' ? '0xa5bf' : method === 'eth_getTransactionReceipt' ? receipt : '0x10' };
     };
     const body = JSON.parse(raw);
     res.setHeader('content-type', 'application/json');

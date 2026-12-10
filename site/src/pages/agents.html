@@ -83,7 +83,7 @@ unzip shopbridge-direct-skill.zip -d ~/.claude/skills</code></pre>
       <p>A harness without native skill-folder support can load <code>SKILL.md</code> as instructions and expose the Python helper as a local tool.</p>
       <h3>Alternative: track main, including unreleased changes</h3>
       <p>This command installs from <strong>main</strong>, not the pinned $version release, and may include unreleased changes. It uses npm tooling and contacts GitHub/npm.</p>
-      <pre class="wrap"><code>npx -y skills@latest add https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/tree/main/gateway/shopbridge-direct-skill -g -y</code></pre>
+      <pre class="wrap"><code>npx -y skills@latest add https://github.com/GiraeffleAeffle/agentcart-shopbridge/tree/main/gateway/shopbridge-direct-skill -g -y</code></pre>
       <h2 id="first-run">First run: doctor</h2>
       <p>Send this JSON to the installed skill’s <code>scripts/shopbridge-command.py</code>:</p>
       <pre><code>{"command":"doctor","args":{}}</code></pre>

@@ -69,8 +69,13 @@ export function normalizeReplayMetadata(value) {
   return normalized;
 }
 
+export function canonicalReplayReference(reference) {
+  const trimmed = String(reference || "").trim();
+  return /^0x[0-9a-fA-F]{64}$/.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+}
+
 export function replayReferenceHash(reference) {
-  return crypto.createHash("sha256").update(String(reference || "").trim()).digest("hex");
+  return crypto.createHash("sha256").update(canonicalReplayReference(reference)).digest("hex");
 }
 
 export function replayRequestHash(bucket, reference, metadata = {}) {
@@ -79,7 +84,7 @@ export function replayRequestHash(bucket, reference, metadata = {}) {
     .update(
       JSON.stringify({
         bucket: requireBucket(bucket),
-        reference: String(reference || "").trim(),
+        reference: canonicalReplayReference(reference),
         metadata: normalizeReplayMetadata(metadata),
       }),
     )
@@ -103,6 +108,10 @@ CREATE TABLE IF NOT EXISTS replay_claims (
   PRIMARY KEY (bucket, reference_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_replay_claims_bucket ON replay_claims(bucket);
+CREATE TABLE IF NOT EXISTS replay_store_probe (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  checked_at TEXT NOT NULL
+);
 `,
   );
 }
@@ -122,14 +131,11 @@ export function sqliteReplayStoreWriteProbe(dbPath, { busyTimeoutMs = DEFAULT_BU
       dbPath,
       `
 PRAGMA busy_timeout=${Number(busyTimeoutMs) || DEFAULT_BUSY_TIMEOUT_MS};
-CREATE TABLE IF NOT EXISTS replay_store_probe (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  checked_at TEXT NOT NULL
-);
+BEGIN IMMEDIATE;
 INSERT INTO replay_store_probe(id, checked_at)
 VALUES (1, ${sqlString(new Date().toISOString())})
 ON CONFLICT(id) DO UPDATE SET checked_at = excluded.checked_at;
-DROP TABLE replay_store_probe;
+COMMIT;
 `,
     );
     return { ok: true, durable: true, driver: "sqlite" };

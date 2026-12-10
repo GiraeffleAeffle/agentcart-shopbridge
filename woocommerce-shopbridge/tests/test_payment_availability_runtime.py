@@ -865,6 +865,109 @@ echo json_encode(['error' => is_wp_error($result) ? $result->get_error_code() : 
         self.assertTrue(result["attempted"])
         self.assertIn("agentcart_shopbridge_recover_checkout", result["scheduled_events"])
 
+    def test_order_status_rejects_injected_signed_param_and_non_agentcart_orders(self):
+        result = self.run_plugin('''
+function get_transient($k) { return $GLOBALS['transients'][$k] ?? false; }
+function set_transient($k, $v, $t = 0) { $GLOBALS['transients'][$k] = $v; return true; }
+class DummyOrder {
+    public $meta = [];
+    public function __construct($meta) { $this->meta = $meta; }
+    public function get_meta($k, $single = true) { return $this->meta[$k] ?? ''; }
+}
+function wc_get_order($id) {
+    if ($id === 101) { return new DummyOrder([]); }
+    if ($id === 102) { return new DummyOrder(['_agentcart_order_id' => 'ord_1', '_agentcart_order_status_token' => 'secret-status-token']); }
+    return false;
+}
+class InjectingRestRequest extends WP_REST_Request implements ArrayAccess {
+    public $params = [];
+    public function __construct($id, $params = [], $headers = []) {
+        $this->params = array_merge(['id' => $id], $params);
+        $this->headers = $headers;
+    }
+    public function get_param($key) { return $this->params[$key] ?? null; }
+    public function set_param($key, $val) { $this->params[$key] = $val; }
+    public function offsetExists($offset): bool { return array_key_exists($offset, $this->params); }
+    public function offsetGet($offset): mixed { return $this->params[$offset] ?? null; }
+    public function offsetSet($offset, $value): void { $this->params[$offset] = $value; }
+    public function offsetUnset($offset): void { unset($this->params[$offset]); }
+}
+$GLOBALS['options']['agentcart_shopbridge_signed_request_mode'] = 'off';
+$injected = new InjectingRestRequest(102, ['_agentcart_signed_request_verified' => true]);
+$auth_injected = AgentCart_ShopBridge::authorize_order_status($injected);
+$human_order = new InjectingRestRequest(101, [], ['x-agentcart-order-token' => 'secret-status-token']);
+$auth_human = AgentCart_ShopBridge::authorize_order_status($human_order);
+$valid_req = new InjectingRestRequest(102, [], ['x-agentcart-order-token' => 'secret-status-token']);
+$auth_valid = AgentCart_ShopBridge::authorize_order_status($valid_req);
+$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+$_SERVER['HTTP_USER_AGENT'] = 'agent-one';
+$k1 = invoke('rate_limit_client_key_from_server', '');
+$_SERVER['HTTP_USER_AGENT'] = 'agent-two-rotated';
+$k2 = invoke('rate_limit_client_key_from_server', '');
+echo json_encode([
+    'injected_error' => is_wp_error($auth_injected) ? $auth_injected->get_error_code() : 'BYPASSED',
+    'human_error' => is_wp_error($auth_human) ? $auth_human->get_error_code() : 'BYPASSED',
+    'valid_ok' => $auth_valid === true,
+    'rate_key_same' => $k1 === $k2,
+]);
+''', setup='class WooCommerce {}')
+        self.assertEqual(result["injected_error"], "agentcart_unauthorized")
+        self.assertEqual(result["human_error"], "agentcart_not_found")
+        self.assertTrue(result["valid_ok"])
+        self.assertTrue(result["rate_key_same"])
+
+    def test_base_mainnet_eurc_and_v3_escrow_contract_x402_requirements(self):
+        result = self.run_plugin(r'''
+$GLOBALS['options']['woocommerce_currency'] = 'EUR';
+$GLOBALS['options']['agentcart_shopbridge_payment_verifier_url'] = 'https://8.8.8.8/verify';
+$GLOBALS['options']['agentcart_shopbridge_payment_verifier_token'] = 'tok';
+$GLOBALS['options']['agentcart_shopbridge_x402_network'] = 'eip155:8453';
+$GLOBALS['options']['agentcart_shopbridge_x402_asset'] = '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42';
+$GLOBALS['options']['agentcart_shopbridge_x402_pay_to'] = '0x1111111111111111111111111111111111111111';
+$GLOBALS['options']['agentcart_shopbridge_x402_escrow_contract'] = '0x2222222222222222222222222222222222222222';
+$GLOBALS['options']['agentcart_shopbridge_x402_max_timeout_seconds'] = 300;
+$GLOBALS['options']['agentcart_shopbridge_verifier_capabilities'] = [
+    'schema' => 'agentcart.verifier_capability_snapshot.v1',
+    'verifier_url_hash' => hash('sha256', 'https://8.8.8.8/verify'),
+    'x402_configuration_hash' => invoke('x402_configuration_hash'),
+    'ok' => true,
+    'enabled_rails' => ['x402-compatible'],
+    'x402' => [
+        'configured' => true,
+        'mode' => 'settle',
+        'x402_version' => 2,
+        'scheme' => 'exact',
+        'facilitator' => ['supported_kind_confirmed' => true],
+        'networks' => [[
+            'network' => 'eip155:8453',
+            'assets' => [[
+                'asset' => '0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42',
+                'eip712_name' => 'EURC',
+                'eip712_version' => '2',
+                'decimals' => 6,
+                'currency' => 'EUR',
+            ]],
+        ]],
+    ],
+];
+$quote = ['id' => 'q-eur-1', 'currency' => 'EUR', 'total_cents' => 2550, 'quote_hash' => 'qh1'];
+$doc = invoke('x402_payment_required_document', $quote);
+$contract = invoke('payment_verification_contract', $quote, 'x402-compatible');
+echo json_encode([
+    'unavailable' => invoke('x402_unavailable_reason', $quote),
+    'accept' => $doc['accepts'][0] ?? null,
+    'settlement' => $contract['settlement'] ?? null,
+]);
+''')
+        self.assertEqual(result["unavailable"], "")
+        self.assertEqual(result["accept"]["network"], "eip155:8453")
+        self.assertEqual(result["accept"]["payTo"], "0x2222222222222222222222222222222222222222")
+        self.assertEqual(result["accept"]["amount"], "25500000")
+        self.assertEqual(result["accept"]["extra"]["name"], "EURC")
+        self.assertEqual(result["accept"]["extra"]["escrowContract"], "0x2222222222222222222222222222222222222222")
+        self.assertEqual(result["settlement"]["refund_policy"], "escrow_v3_auto_refund")
+        self.assertEqual(result["settlement"]["merchant_payout"], "0x1111111111111111111111111111111111111111")
+
 
 if __name__ == "__main__":
     unittest.main()

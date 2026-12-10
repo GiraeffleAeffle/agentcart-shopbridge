@@ -1,6 +1,6 @@
 # Non-maintainer merchant setup walkthrough
 
-GitHub issue: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/20
+GitHub issue: https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/20
 
 ## What to build
 

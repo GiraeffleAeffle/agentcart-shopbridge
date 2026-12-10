@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 SITE = Path(__file__).resolve().parent
 SOURCE = SITE / "src"
 RELEASE_FILE = SITE / "release.json"
-REPOSITORY = "https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge"
+REPOSITORY = "https://github.com/GiraeffleAeffle/agentcart-shopbridge"
 PAGES = (
     ("home", "index.html", "/", "AgentCart ShopBridge — commerce for buyer agents", "A WooCommerce plugin, direct buyer agent skill and quote-bound payment verification. Current public pilot: testnet and sandbox only."),
     ("merchants", "merchants/index.html", "/merchants/", "WooCommerce integration guide — AgentCart ShopBridge", "Install the ShopBridge WooCommerce plugin, configure a verifier and prepare for supervised Tempo Moderato testnet enrollment."),

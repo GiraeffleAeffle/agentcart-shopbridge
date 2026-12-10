@@ -101,7 +101,7 @@
         <li>Publish and check the HTTPS manifest, registry proof, revocations and bundle; confirm the exact finalized registry record rather than relying on a hosted submission.</li>
       </ul>
       <h2 id="verifier">Payment verification is a separate service</h2>
-      <p>The external verifier image is <code>ghcr.io/giraeffleaeffle/agentcart-shopbridge-verifier</code>. An operator runs the verifier and configures its rail-specific credentials and payment profile, then sets its URL and token in the plugin. See the <a href="https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/blob/main/docs/VERIFIER_CONTRACT.md">verifier contract and integration requirements</a>.</p>
+      <p>The external verifier image is <code>ghcr.io/giraeffleaeffle/agentcart-shopbridge-verifier</code>. An operator runs the verifier and configures its rail-specific credentials and payment profile, then sets its URL and token in the plugin. See the <a href="https://github.com/GiraeffleAeffle/agentcart-shopbridge/blob/main/docs/VERIFIER_CONTRACT.md">verifier contract and integration requirements</a>.</p>
       <p>With <code>external_verifier_only</code>, a trusted merchant token cannot bypass payment verification to mark a demo order paid. The verifier must bind the receipt to amount, currency, merchant destination, quote hash, payment contract hash and a replay-safe transaction reference.</p>
     <div class="table-scroll" role="region" aria-label="Payment rails and maturity" tabindex="0">
       <table>
@@ -129,7 +129,7 @@
         <li>On-chain registry record id.</li>
       </ol>
       <p>After saving these fields, refresh the metadata and public endpoint check. Review the observer’s exact zero-value transaction plan in your own wallet. The observer verifies the exact transaction and active record at a finalized block; then run the plugin’s registry health check. Never enter a private key, seed phrase, wallet session or signature into WordPress.</p>
-      <p>The registry controller is a separate role from the merchant’s payment recipient. Read the <a href="https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/blob/main/docs/MERCHANT_ONCHAIN_ENROLLMENT.md">supervised enrollment procedure</a>.</p>
+      <p>The registry controller is a separate role from the merchant’s payment recipient. Read the <a href="https://github.com/GiraeffleAeffle/agentcart-shopbridge/blob/main/docs/MERCHANT_ONCHAIN_ENROLLMENT.md">supervised enrollment procedure</a>.</p>
       <h2 id="endpoints">Public discovery and commerce endpoints</h2>
       <p>These paths belong to your merchant’s HTTPS origin, not to agentcart.eu:</p>
       <ul>
@@ -143,7 +143,7 @@
       </ul>
       <p>Order creation uses <code>/wp-json/agentcart/v1/orders</code>; status uses <code>/wp-json/agentcart/v1/orders/{id}/status</code> with an order token. Refund and cancellation routes under the order require a merchant token or trusted gateway; they are not public buyer actions. Support diagnostics and checkout recovery require WooCommerce manager permissions. Signed-request policy can further restrict sensitive calls.</p>
       <h2>Optional Kubernetes deployment</h2>
-      <p>For operators who already use Kubernetes, the repository provides an optional <a href="https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/tree/main/charts/agentcart-shopbridge">single-store Helm chart</a>. A normal WordPress plugin installation does not require Helm.</p>
+      <p>For operators who already use Kubernetes, the repository provides an optional <a href="https://github.com/GiraeffleAeffle/agentcart-shopbridge/tree/main/charts/agentcart-shopbridge">single-store Helm chart</a>. A normal WordPress plugin installation does not require Helm.</p>
       <h2 id="pilot">Join the supervised pilot</h2>
       <p>Email <a href="mailto:contact@agentcart.eu">contact@agentcart.eu</a> with your staging shop and integration questions. The pilot is testnet and sandbox only; no real money moves.</p>
       </article>

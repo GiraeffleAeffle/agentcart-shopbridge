@@ -1659,7 +1659,7 @@ def registry_records_from_source(
         diagnostics.update(authority="smart_contract", transport="direct_json_rpc")
         try:
             deployment = configured_onchain_deployment(args)
-            if (deployment.chain_id in {1, 100, 4217} or arg_bool(args, "require_admission", env_bool("SHOPBRIDGE_REQUIRE_ADMISSION", False))) and deployment.registry_version != 2:
+            if (deployment.chain_id in {1, 10, 100, 137, 4217, 8453, 42161} or arg_bool(args, "require_admission", env_bool("SHOPBRIDGE_REQUIRE_ADMISSION", False))) and deployment.registry_version != 2:
                 raise onchain_rpc.OnchainRpcError("marketplace_registry_v2_admission_required")
             preferred_record_ids, preferred_domain_hashes = preferred_onchain_candidates(args)
             hinted_record_ids: set[str] = set()
@@ -3926,7 +3926,7 @@ def resolve_record_for_discovery(record: dict[str, Any], args: dict[str, Any]) -
     identity = record.get("onchain_identity") or {}
     record_id = str(identity.get("record_id") or "").lower()
     admission = (args.get("_verified_admissions") or {}).get(record_id)
-    require_admission = arg_bool(args, "require_admission", env_bool("SHOPBRIDGE_REQUIRE_ADMISSION", False)) or str(identity.get("chain_id") or "") in {"eip155:1", "eip155:100", "eip155:4217"}
+    require_admission = arg_bool(args, "require_admission", env_bool("SHOPBRIDGE_REQUIRE_ADMISSION", False)) or str(identity.get("chain_id") or "") in {"eip155:1", "eip155:10", "eip155:100", "eip155:137", "eip155:4217", "eip155:8453", "eip155:42161"}
     if require_admission and (not isinstance(admission, dict) or admission.get("eligible") is not True):
         raise SystemExit("merchant requires a fresh pinned v2 admission before marketplace comparison")
     result["admission"] = admission or {"eligible": False, "state": "identity_only_pilot"}
@@ -3936,7 +3936,13 @@ def resolve_record_for_discovery(record: dict[str, Any], args: dict[str, Any]) -
 def quote_latest_delivery_key(quote: dict[str, Any]) -> str:
     delivery = quote.get("delivery_window") or quote.get("delivery_estimate") or {}
     if isinstance(delivery, dict):
-        return str(delivery.get("latest_date") or delivery.get("label") or "9999-12-31")
+        latest = str(delivery.get("latest_date") or "").strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", latest):
+            try:
+                dt.date.fromisoformat(latest)
+                return latest
+            except ValueError:
+                pass
     return "9999-12-31"
 
 

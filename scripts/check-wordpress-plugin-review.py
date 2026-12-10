@@ -181,9 +181,10 @@ def check_rate_limit_controls(source: str) -> None:
     for literal in ["'retry_after_seconds'", "'reset_at'", "gmdate('c'", "'remaining'"]:
         if literal not in error_body:
             fail(f"rate limit error missing retry metadata: {literal}")
-    for literal in ["wp_unslash($_SERVER['REMOTE_ADDR']", "wp_unslash($_SERVER['HTTP_USER_AGENT']"]:
-        if literal not in key_body:
-            fail(f"rate limit client key must use sanitized server data: {literal}")
+    if "wp_unslash($_SERVER['REMOTE_ADDR']" not in key_body:
+        fail("rate limit client key must use sanitized server data: wp_unslash($_SERVER['REMOTE_ADDR']")
+    if "HTTP_USER_AGENT" in key_body:
+        fail("rate limit client key must not include attacker-controlled HTTP_USER_AGENT")
     if "x-forwarded-for" in key_body.lower():
         fail("rate limit client key must not trust X-Forwarded-For directly")
     if "'registry'" not in document_body:

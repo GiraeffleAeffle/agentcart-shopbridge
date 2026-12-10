@@ -1,6 +1,6 @@
 {
   "name": "agentcart",
-  "version": "1.25.2",
+  "version": "1.26.0",
   "private": true,
   "type": "module",
   "description": "Household-safe commerce bridge demo with optional Tempo MPP smoke tooling.",
@@ -21,7 +21,7 @@
     "viem": "2.52.2"
   },
   "overrides": {
-    "ws": "^8.21.0",
+    "ws": "^8.22.3",
     "zod": "^4.6.6"
   }
 }

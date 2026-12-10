@@ -1,6 +1,6 @@
 # External beta go/no-go release decision
 
-GitHub issue: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/21
+GitHub issue: https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/21
 
 ## What to build
 

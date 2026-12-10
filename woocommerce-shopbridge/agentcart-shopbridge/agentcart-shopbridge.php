@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AgentCart ShopBridge
  * Description: Exposes opt-in WooCommerce catalog, quote, and paid-order endpoints for AgentCart household agents.
- * Version: 1.25.2
+ * Version: 1.26.0
  * Requires at least: 6.4
  * Requires PHP: 8.1
  * Requires Plugins: woocommerce
@@ -73,14 +73,44 @@ final class AgentCart_ShopBridge {
     const X402_ASSET_OPTION = 'agentcart_shopbridge_x402_asset';
     const VERIFIER_CAPABILITIES_OPTION = 'agentcart_shopbridge_verifier_capabilities';
     const X402_PAY_TO_OPTION = 'agentcart_shopbridge_x402_pay_to';
+    const X402_ESCROW_CONTRACT_OPTION = 'agentcart_shopbridge_x402_escrow_contract';
     const X402_MAX_TIMEOUT_SECONDS_OPTION = 'agentcart_shopbridge_x402_max_timeout_seconds';
     const X402_ASSETS = [
         'eip155:84532' => [
-            'asset' => '0x036CbD53842c5426634e7929541eC2318f3dCF7e', // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
-            'name' => 'USDC',
-            'version' => '2',
-            'decimals' => 6,
-            'currency' => 'USD',
+            '0x036cbd53842c5426634e7929541ec2318f3dcf7e' => [ // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'asset' => '0x036CbD53842c5426634e7929541eC2318f3dCF7e', // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'symbol' => 'USDC',
+                'name' => 'USDC',
+                'version' => '2',
+                'decimals' => 6,
+                'currency' => 'USD',
+            ],
+            '0x808456652fdb597867f38412077a9182bf77359f' => [ // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'asset' => '0x808456652fdb597867f38412077A9182bf77359F', // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'symbol' => 'EURC',
+                'name' => 'EURC',
+                'version' => '2',
+                'decimals' => 6,
+                'currency' => 'EUR',
+            ],
+        ],
+        'eip155:8453' => [
+            '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' => [ // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'asset' => '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'symbol' => 'USDC',
+                'name' => 'USD Coin',
+                'version' => '2',
+                'decimals' => 6,
+                'currency' => 'USD',
+            ],
+            '0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42' => [ // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'asset' => '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42', // phpcs:ignore PHPCompatibility.Miscellaneous.ValidIntegers.HexNumericStringFound -- EVM address, never used numerically.
+                'symbol' => 'EURC',
+                'name' => 'EURC',
+                'version' => '2',
+                'decimals' => 6,
+                'currency' => 'EUR',
+            ],
         ],
     ];
     const SIGNED_REQUEST_MODE_OPTION = 'agentcart_shopbridge_signed_request_mode';
@@ -135,9 +165,25 @@ final class AgentCart_ShopBridge {
     const STOCK_HOLD_MODE_OPTION = 'agentcart_shopbridge_stock_hold_mode';
     const STOCK_HOLD_MINUTES_OPTION = 'agentcart_shopbridge_stock_hold_minutes';
     const STOCK_HOLDS_OPTION = 'agentcart_shopbridge_stock_holds';
+    const MAX_QUOTE_ITEMS = 50;
+
+    /**
+     * Request-scoped signed request verification state stored outside user parameters.
+     *
+     * @var WeakMap|null
+     */
+    private static ?WeakMap $signed_request_verifications = null;
+
+    /**
+     * Per-request cache of public DNS/IP checks for payment verifier hostnames.
+     *
+     * @var array<string, bool>
+     */
+    private static $verifier_host_public_cache = [];
 
     public static function init() {
         AgentCart_ShopBridge_Checkout_Store::init();
+        add_action('before_woocommerce_init', [__CLASS__, 'declare_woocommerce_compatibility']);
         // phpcs:ignore WordPress.WP.CronInterval.ChangeDetected -- Recovery trait defines a bounded one-minute schedule.
         add_filter('cron_schedules', [__CLASS__, 'operations_cron_schedules']);
         add_action('init', [__CLASS__, 'ensure_operations_schedule']);
@@ -152,6 +198,12 @@ final class AgentCart_ShopBridge {
         add_action('parse_request', [__CLASS__, 'maybe_serve_well_known_manifest']);
         add_action('woocommerce_product_options_general_product_data', [__CLASS__, 'render_product_agentcart_options']);
         add_action('woocommerce_admin_process_product_object', [__CLASS__, 'save_product_agentcart_options']);
+    }
+
+    public static function declare_woocommerce_compatibility() {
+        if (class_exists('\Automattic\WooCommerce\Utilities\FeaturesUtil')) {
+            \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
+        }
     }
 
     public static function invalidate_verifier_capabilities($option, $old_value, $value) {
@@ -325,6 +377,11 @@ final class AgentCart_ShopBridge {
             'default' => '',
         ]);
         register_setting('agentcart_shopbridge', self::X402_PAY_TO_OPTION, [
+            'type' => 'string',
+            'sanitize_callback' => 'sanitize_text_field',
+            'default' => '',
+        ]);
+        register_setting('agentcart_shopbridge', self::X402_ESCROW_CONTRACT_OPTION, [
             'type' => 'string',
             'sanitize_callback' => 'sanitize_text_field',
             'default' => '',
@@ -539,6 +596,7 @@ final class AgentCart_ShopBridge {
         $x402_asset = self::x402_asset();
         $x402_asset_symbol = self::x402_asset_symbol();
         $x402_pay_to = self::x402_pay_to();
+        $x402_escrow_contract = self::x402_escrow_contract();
         $x402_max_timeout_seconds = self::x402_max_timeout_seconds();
         $support_email = self::support_email();
         $returns_url = self::returns_url();
@@ -741,9 +799,10 @@ final class AgentCart_ShopBridge {
                     <?php self::render_tempo_network_setting_row(self::tempo_network()); ?>
                     <?php self::render_text_setting_row('Tempo merchant payment recipient', self::TEMPO_RECIPIENT_OPTION, $tempo_recipient, 'AGENTCART_TEMPO_RECIPIENT_ADDRESS', 'Public wallet or payment-provider address receiving quote-bound payments. This merchant payment recipient is different from the registry controller and buyer wallet.'); ?>
                     <?php self::render_text_setting_row('Stripe profile / network id', self::STRIPE_PROFILE_ID_OPTION, $stripe_profile_id, 'AGENTCART_STRIPE_PROFILE_ID', 'Optional Stripe Business Network or profile id. Only advertise this when the verifier can confirm Stripe machine-payment credentials and refunds for the shop.'); ?>
-                    <?php self::render_text_setting_row('x402 network', self::X402_NETWORK_OPTION, $x402_network, 'AGENTCART_X402_NETWORK', 'Base Sepolia only: eip155:84532. Check verifier capabilities explicitly after configuring the destination.'); ?>
-                    <?php self::render_text_setting_row('x402 asset contract', self::X402_ASSET_OPTION, $x402_asset, 'AGENTCART_X402_ASSET', 'Base Sepolia USDC: 0x036CbD53842c5426634e7929541eC2318f3dCF7e. Fixed USDC domain, six decimals, USD quotes only.'); ?>
-                    <?php self::render_text_setting_row('x402 payTo address', self::X402_PAY_TO_OPTION, $x402_pay_to, 'AGENTCART_X402_PAY_TO', 'Public merchant EVM destination. Changing it invalidates the verifier capability snapshot.'); ?>
+                    <?php self::render_text_setting_row('x402 network', self::X402_NETWORK_OPTION, $x402_network, 'AGENTCART_X402_NETWORK', 'Base Mainnet (eip155:8453) or Base Sepolia (eip155:84532). Check verifier capabilities explicitly after configuring the destination.'); ?>
+                    <?php self::render_text_setting_row('x402 asset contract', self::X402_ASSET_OPTION, $x402_asset, 'AGENTCART_X402_ASSET', 'Base USDC or EURC contract address (six decimals; quote currency must match USD for USDC or EUR for EURC).'); ?>
+                    <?php self::render_text_setting_row('x402 payTo address', self::X402_PAY_TO_OPTION, $x402_pay_to, 'AGENTCART_X402_PAY_TO', 'Public merchant EVM payout address. Changing it invalidates the verifier capability snapshot.'); ?>
+                    <?php self::render_text_setting_row('x402 OrderEscrowV3 contract', self::X402_ESCROW_CONTRACT_OPTION, $x402_escrow_contract, 'AGENTCART_X402_ESCROW_CONTRACT', 'Optional V3 delivery-gated escrow contract on Base. When set, x402 checkouts settle into escrow and enable auto-refunds.'); ?>
                     <?php self::render_setting_row('number', 'x402 timeout seconds', self::X402_MAX_TIMEOUT_SECONDS_OPTION, $x402_max_timeout_seconds, 'AGENTCART_X402_MAX_TIMEOUT_SECONDS', 'Authorization validity window: 30–300 seconds.'); ?>
                     <?php self::render_text_setting_row('Payment verifier URL', self::PAYMENT_VERIFIER_URL_OPTION, $payment_verifier_url, 'AGENTCART_PAYMENT_VERIFIER_URL', 'Service that confirms the exact quote was paid before WooCommerce marks the order paid, and confirms rail-bound refunds before production refunds are recorded.'); ?>
                     <?php self::render_password_setting_row('Payment verifier token', self::PAYMENT_VERIFIER_TOKEN_OPTION, self::payment_verifier_token(), 'AGENTCART_PAYMENT_VERIFIER_TOKEN', 'Optional secret this plugin sends to the verifier so only this shop can ask it to approve payments and refunds.'); ?>
@@ -2251,14 +2310,14 @@ final class AgentCart_ShopBridge {
         if (is_wp_error($signed_request)) {
             return $signed_request;
         }
-        if (self::signed_request_verified($request)) {
-            return true;
-        }
         if (self::has_valid_merchant_token($request)) {
             return true;
         }
         $order = wc_get_order(intval($request['id']));
         if (!$order) {
+            return new WP_Error('agentcart_not_found', 'Order not found.', ['status' => 404]);
+        }
+        if ((string) $order->get_meta('_agentcart_order_id', true) === '') {
             return new WP_Error('agentcart_not_found', 'Order not found.', ['status' => 404]);
         }
         $configured = (string) $order->get_meta(self::STATUS_TOKEN_META, true);
@@ -2314,6 +2373,10 @@ final class AgentCart_ShopBridge {
     }
 
     private static function enforce_signed_request_policy(WP_REST_Request $request, $bucket) {
+        if (self::$signed_request_verifications === null) {
+            self::$signed_request_verifications = new WeakMap();
+        }
+        unset(self::$signed_request_verifications[$request]);
         $bucket = sanitize_key((string) $bucket);
         $mode = self::signed_request_mode();
         if ($mode === 'off') {
@@ -2351,9 +2414,11 @@ final class AgentCart_ShopBridge {
             return $verification;
         }
         self::record_signed_request_audit_event($request, $bucket, 'verified', $verification);
-        $request->set_param('_agentcart_signed_request_verified', true);
-        $request->set_param('_agentcart_signed_request_signer', (string) ($verification['signer'] ?? ''));
-        $request->set_param('_agentcart_signed_request_key_id', (string) ($verification['key_id'] ?? ''));
+        self::$signed_request_verifications[$request] = [
+            'verified' => true,
+            'signer' => (string) ($verification['signer'] ?? ''),
+            'key_id' => (string) ($verification['key_id'] ?? ''),
+        ];
         return true;
     }
 
@@ -2459,7 +2524,11 @@ final class AgentCart_ShopBridge {
     }
 
     private static function signed_request_verified(WP_REST_Request $request) {
-        return $request->get_param('_agentcart_signed_request_verified') === true;
+        if (self::$signed_request_verifications === null || !isset(self::$signed_request_verifications[$request])) {
+            return false;
+        }
+        $state = self::$signed_request_verifications[$request];
+        return is_array($state) && ($state['verified'] ?? false) === true;
     }
 
     private static function signed_request_required_for_bucket($bucket) {
@@ -2802,8 +2871,7 @@ final class AgentCart_ShopBridge {
 
     private static function rate_limit_client_key_from_server($token_hint = '') {
         $ip = sanitize_text_field((string) wp_unslash($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
-        $agent = sanitize_text_field((string) wp_unslash($_SERVER['HTTP_USER_AGENT'] ?? ''));
-        return hash('sha256', implode('|', [$ip, $agent, $token_hint]));
+        return hash('sha256', implode('|', [$ip, $token_hint]));
     }
 
     private static function rate_limit_window_start($window) {
@@ -5246,6 +5314,8 @@ final class AgentCart_ShopBridge {
 
     private static function render_setting_row($type, $label, $option, $value, $constant, $description) {
         $constant_defined = defined($constant);
+        $hide_secret_value = $constant_defined && ($type === 'password' || $option === self::TOKEN_OPTION);
+        $input_type = $hide_secret_value ? 'password' : $type;
         ?>
         <tr>
             <th scope="row"><label for="<?php echo esc_attr($option); ?>"><?php echo esc_html($label); ?></label></th>
@@ -5253,13 +5323,16 @@ final class AgentCart_ShopBridge {
                 <input
                     id="<?php echo esc_attr($option); ?>"
                     name="<?php echo esc_attr($option); ?>"
-                    type="<?php echo esc_attr($type); ?>"
+                    type="<?php echo esc_attr($input_type); ?>"
                     class="regular-text"
-                    value="<?php echo esc_attr((string) $value); ?>"
+                    value="<?php echo $hide_secret_value ? '' : esc_attr((string) $value); ?>"
+                    <?php if ($hide_secret_value) : ?>
+                        placeholder="Configured via wp-config.php constant"
+                    <?php endif; ?>
                     autocomplete="off"
                     <?php disabled($constant_defined); ?>
                 >
-                <?php if ($type === 'password') : ?>
+                <?php if ($type === 'password' && !$hide_secret_value) : ?>
                     <button
                         type="button"
                         class="button"
@@ -6008,6 +6081,21 @@ final class AgentCart_ShopBridge {
         if (!$items) {
             return new WP_Error('agentcart_bad_request', 'items are required.', ['status' => 400]);
         }
+        if (count($items) > self::MAX_QUOTE_ITEMS) {
+            return new WP_Error('agentcart_items_limit_exceeded', 'Too many quote line items requested.', ['status' => 400]);
+        }
+        $aggregated_quantities = [];
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                return new WP_Error('agentcart_bad_request', 'Each item must be an object.', ['status' => 400]);
+            }
+            $product_id = self::source_product_id($item);
+            $quantity = intval($item['quantity'] ?? 1);
+            if ($product_id < 1 || $quantity < 1) {
+                return new WP_Error('agentcart_quantity_invalid', 'Quantity must be at least 1 for product: ' . $product_id, ['status' => 400]);
+            }
+            $aggregated_quantities[$product_id] = ($aggregated_quantities[$product_id] ?? 0) + $quantity;
+        }
         $ship_to = self::normalize_address($body['ship_to'] ?? ['country' => WC()->countries->get_base_country() ?: 'DE']);
         $address_error = self::validate_quote_address($ship_to);
         if (is_wp_error($address_error)) {
@@ -6022,12 +6110,7 @@ final class AgentCart_ShopBridge {
             return $cart;
         }
         $quote_items = [];
-        foreach ($items as $item) {
-            $product_id = self::source_product_id($item);
-            $quantity = intval($item['quantity'] ?? 1);
-            if ($quantity < 1) {
-                return new WP_Error('agentcart_quantity_invalid', 'Quantity must be at least 1 for product: ' . $product_id, ['status' => 400]);
-            }
+        foreach ($aggregated_quantities as $product_id => $quantity) {
             $product = wc_get_product($product_id);
             if (!$product || $product->get_status() !== 'publish') {
                 return new WP_Error('agentcart_product_missing', 'Product not found: ' . $product_id, ['status' => 404]);
@@ -6322,6 +6405,9 @@ final class AgentCart_ShopBridge {
             $payment_verification = self::verify_payment_receipt($quote, $receipt, $body, $request, $checkout_draft);
         }
         if (is_wp_error($payment_verification)) {
+            if ($payment_verification->get_error_code() === 'agentcart_payment_replay') {
+                $checkout_definitive_rejection = 'agentcart_payment_replay';
+            }
             return $payment_verification;
         }
         AgentCart_ShopBridge_Checkout_Store::verified($checkout_draft, $payment_verification, $receipt);
@@ -6457,7 +6543,12 @@ final class AgentCart_ShopBridge {
                 $checkout_draft->read_meta_data(true);
                 if (!self::checkout_order_complete($checkout_draft)) {
                     $paid = json_decode((string) $checkout_draft->get_meta('_agentcart_payment_verification', true), true);
-                    AgentCart_ShopBridge_Checkout_Store::failure($checkout_draft, 'checkout_incomplete', is_array($paid) && !empty($paid));
+                    $is_paid = is_array($paid) && !empty($paid);
+                    if (!$is_paid && !empty($checkout_definitive_rejection)) {
+                        AgentCart_ShopBridge_Checkout_Store::failure($checkout_draft, (string) $checkout_definitive_rejection, false, true);
+                    } else {
+                        AgentCart_ShopBridge_Checkout_Store::failure($checkout_draft, 'checkout_incomplete', $is_paid);
+                    }
                 }
             }
             self::release_quote_lock($merchant_quote_id);
@@ -6469,7 +6560,7 @@ final class AgentCart_ShopBridge {
 
     public static function order_status(WP_REST_Request $request) {
         $order = wc_get_order(intval($request['id']));
-        if (!$order) {
+        if (!$order || (string) $order->get_meta('_agentcart_order_id', true) === '') {
             return new WP_Error('agentcart_not_found', 'Order not found.', ['status' => 404]);
         }
         return self::serialize_order_status($order);
@@ -6622,6 +6713,14 @@ final class AgentCart_ShopBridge {
                 $refund->update_meta_data(self::REFUND_REQUESTED_REFERENCE_META, $requested_reference);
             }
             $refund->save();
+
+            // Reload fresh order instance so wc_create_refund()'s refunded status transition and refunds cache are preserved.
+            $order = wc_get_order($order->get_id());
+            if (!$order) {
+                return new WP_Error('agentcart_refund_persistence_unavailable', 'Order could not be reloaded after refund creation.', ['status' => 503]);
+            }
+            $order->get_data_store()->read($order);
+            $order->read_meta_data(true);
 
             $refunds = self::stored_refund_events($order);
             $refunds[] = [
@@ -8423,7 +8522,7 @@ final class AgentCart_ShopBridge {
                     'id' => 'tempo-mpp',
                     'profile_id' => self::tempo_payment_profile_configured() ? 'mpp-http-auth' : null,
                     'type' => 'stablecoin',
-                    'available' => (self::tempo_recipient() !== '' || self::payment_verifier_url() !== '') && (!self::external_verifier_required_for_checkout() || self::tempo_quote_currency_matches($quote['currency'] ?? get_woocommerce_currency())),
+                    'available' => (self::external_verifier_required_for_checkout() ? self::tempo_recipient() !== '' : (self::tempo_recipient() !== '' || self::payment_verifier_url() !== '')) && (!self::external_verifier_required_for_checkout() || self::tempo_quote_currency_matches($quote['currency'] ?? get_woocommerce_currency())),
                     'unavailable_reason' => self::external_verifier_required_for_checkout() && !self::tempo_quote_currency_matches($quote['currency'] ?? get_woocommerce_currency()) ? 'tempo_settlement_currency_mismatch' : null,
                     'network' => self::tempo_network(),
                     'recipient' => self::tempo_recipient(),
@@ -8450,11 +8549,13 @@ final class AgentCart_ShopBridge {
                     'unavailable_reason' => $x402 === null ? self::x402_unavailable_reason($quote) : null,
                     'network' => self::x402_network(),
                     'asset' => self::x402_asset(),
-                    'pay_to' => self::x402_pay_to(),
+                    'pay_to' => self::x402_effective_pay_to(),
+                    'merchant_payout' => self::x402_pay_to(),
+                    'escrow_contract' => self::x402_escrow_contract() !== '' ? self::x402_escrow_contract() : null,
                     'amount' => self::x402_atomic_amount(intval($quote['total_cents'] ?? 0)),
                     'x402_version' => 2,
                     'scheme' => 'exact',
-                    'refund_policy' => 'unsupported_manual_only',
+                    'refund_policy' => self::x402_escrow_contract() !== '' ? 'escrow_v3_auto_refund' : 'unsupported_manual_only',
                 ],
                 [
                     'id' => 'http-402-compatible',
@@ -8475,7 +8576,7 @@ final class AgentCart_ShopBridge {
 
     private static function available_payment_rails_for_quote($quote) {
         $rails = [];
-        if ((self::tempo_recipient() !== '' || self::payment_verifier_url() !== '' || !self::external_verifier_required_for_checkout()) && (!self::external_verifier_required_for_checkout() || self::tempo_quote_currency_matches($quote['currency'] ?? get_woocommerce_currency()))) {
+        if ((self::external_verifier_required_for_checkout() ? self::tempo_recipient() !== '' : (self::tempo_recipient() !== '' || self::payment_verifier_url() !== '' || !self::external_verifier_required_for_checkout())) && (!self::external_verifier_required_for_checkout() || self::tempo_quote_currency_matches($quote['currency'] ?? get_woocommerce_currency()))) {
             $rails[] = 'tempo-mpp';
         }
         if (self::stripe_payment_profile_configured()) {
@@ -8530,15 +8631,24 @@ final class AgentCart_ShopBridge {
                 'asset' => ['denomination' => (string) ($quote['currency'] ?? get_woocommerce_currency())],
             ];
         } elseif ($rail === 'x402-compatible') {
+            $escrow_contract = self::x402_escrow_contract();
+            $extra = ['name' => self::x402_eip712_name(), 'version' => self::x402_eip712_version()];
+            if ($escrow_contract !== '') {
+                $extra['escrowContract'] = strtolower($escrow_contract);
+            }
             $contract['settlement'] = [
                 'network' => self::x402_network(),
                 'asset' => self::x402_asset(),
-                'pay_to' => self::x402_pay_to(),
+                'pay_to' => self::x402_effective_pay_to(),
                 'amount' => self::x402_atomic_amount(intval($quote['total_cents'] ?? 0)),
                 'max_timeout_seconds' => self::x402_max_timeout_seconds(),
-                'extra' => ['name' => 'USDC', 'version' => '2'],
-                'refund_policy' => 'unsupported_manual_only',
+                'extra' => $extra,
+                'refund_policy' => $escrow_contract !== '' ? 'escrow_v3_auto_refund' : 'unsupported_manual_only',
             ];
+            if ($escrow_contract !== '') {
+                $contract['settlement']['escrow_contract'] = strtolower($escrow_contract);
+                $contract['settlement']['merchant_payout'] = self::x402_pay_to();
+            }
             $contract['payment_required'] = self::x402_payment_required_document($quote);
         }
         return $contract;
@@ -8556,6 +8666,14 @@ final class AgentCart_ShopBridge {
         $quote_id = (string) ($quote['id'] ?? '');
         $checkout_endpoint = rest_url(self::API_NAMESPACE . '/orders');
         $amount_cents = intval($quote['total_cents'] ?? 0);
+        $escrow_contract = self::x402_escrow_contract();
+        $extra = [
+            'name' => self::x402_eip712_name(),
+            'version' => self::x402_eip712_version(),
+        ];
+        if ($escrow_contract !== '') {
+            $extra['escrowContract'] = strtolower($escrow_contract);
+        }
         return [
             'x402Version' => 2,
             'resource' => [
@@ -8568,13 +8686,10 @@ final class AgentCart_ShopBridge {
                     'scheme' => 'exact',
                     'network' => self::x402_network(),
                     'amount' => self::x402_atomic_amount($amount_cents),
-                    'payTo' => self::x402_pay_to(),
+                    'payTo' => self::x402_effective_pay_to(),
                     'asset' => self::x402_asset(),
                     'maxTimeoutSeconds' => self::x402_max_timeout_seconds(),
-                    'extra' => [
-                        'name' => self::x402_asset_symbol(),
-                        'version' => '2',
-                    ],
+                    'extra' => $extra,
                 ],
             ],
             'error' => 'PAYMENT-SIGNATURE header or quote-bound payment_receipt is required',
@@ -8607,9 +8722,10 @@ final class AgentCart_ShopBridge {
         } elseif (!isset(self::X402_ASSETS[self::x402_network()])) {
             $missing[] = 'x402_network_unsupported';
         }
+        $asset_profile = self::x402_asset_profile();
         if (self::x402_asset() === '') {
             $missing[] = 'x402_asset';
-        } elseif (strtolower(self::x402_asset()) !== strtolower(self::X402_ASSETS['eip155:84532']['asset'])) {
+        } elseif ($asset_profile === null) {
             $missing[] = 'x402_asset_unsupported';
         }
         if (self::x402_pay_to() === '') {
@@ -8617,18 +8733,22 @@ final class AgentCart_ShopBridge {
         } elseif (!preg_match('/^0x[0-9a-fA-F]{40}$/', self::x402_pay_to())) {
             $missing[] = 'x402_pay_to_invalid';
         }
+        if (self::x402_escrow_contract() !== '' && !preg_match('/^0x[0-9a-fA-F]{40}$/', self::x402_escrow_contract())) {
+            $missing[] = 'x402_escrow_contract_invalid';
+        }
         $timeout = defined('AGENTCART_X402_MAX_TIMEOUT_SECONDS') ? AGENTCART_X402_MAX_TIMEOUT_SECONDS : get_option(self::X402_MAX_TIMEOUT_SECONDS_OPTION, 300);
         if (!is_numeric($timeout) || intval($timeout) < 30 || intval($timeout) > 300) {
             $missing[] = 'x402_max_timeout_seconds';
         }
-        if ($currency !== 'USD') {
-            $missing[] = 'quote_currency_' . strtolower($currency) . '_does_not_match_x402_asset_currency_usd';
+        $expected_currency = $asset_profile !== null ? strtoupper((string) $asset_profile['currency']) : 'USD';
+        if ($currency !== $expected_currency) {
+            $missing[] = 'quote_currency_' . strtolower($currency) . '_does_not_match_x402_asset_currency_' . strtolower($expected_currency);
         }
         return implode(',', $missing);
     }
 
     private static function x402_configuration_hash() {
-        return hash('sha256', wp_json_encode([self::x402_network(), self::x402_asset(), self::x402_pay_to()]));
+        return hash('sha256', wp_json_encode([self::x402_network(), self::x402_asset(), self::x402_pay_to(), self::x402_escrow_contract()]));
     }
 
     private static function verifier_capability_snapshot() {
@@ -8653,14 +8773,20 @@ final class AgentCart_ShopBridge {
             || ($x402['scheme'] ?? '') !== 'exact' || !in_array('x402-compatible', $snapshot['enabled_rails'] ?? [], true)) {
             return false;
         }
+        $asset_profile = self::x402_asset_profile();
+        if ($asset_profile === null) {
+            return false;
+        }
         foreach ($x402['networks'] ?? [] as $network) {
             if (($network['network'] ?? '') !== self::x402_network()) {
                 continue;
             }
             foreach ($network['assets'] ?? [] as $asset) {
                 if (strtolower($asset['asset'] ?? '') === strtolower(self::x402_asset())
-                    && ($asset['eip712_name'] ?? '') === 'USDC' && ($asset['eip712_version'] ?? '') === '2'
-                    && ($asset['decimals'] ?? 0) === 6 && ($asset['currency'] ?? '') === 'USD') {
+                    && ($asset['eip712_name'] ?? '') === $asset_profile['name']
+                    && ($asset['eip712_version'] ?? '') === $asset_profile['version']
+                    && ($asset['decimals'] ?? 0) === $asset_profile['decimals']
+                    && ($asset['currency'] ?? '') === $asset_profile['currency']) {
                     return true;
                 }
             }
@@ -8714,9 +8840,9 @@ final class AgentCart_ShopBridge {
 
     private static function payment_verifier_url() {
         if (defined('AGENTCART_PAYMENT_VERIFIER_URL')) {
-            $value = self::normalize_payment_verifier_url((string) AGENTCART_PAYMENT_VERIFIER_URL);
-            if ($value !== '') {
-                return $value;
+            $raw = trim((string) AGENTCART_PAYMENT_VERIFIER_URL);
+            if ($raw !== '') {
+                return self::normalize_payment_verifier_url($raw);
             }
         }
         return self::normalize_payment_verifier_url((string) get_option(self::PAYMENT_VERIFIER_URL_OPTION, ''));
@@ -8785,6 +8911,9 @@ final class AgentCart_ShopBridge {
             return false;
         }
 
+        if (array_key_exists($host, self::$verifier_host_public_cache)) {
+            return self::$verifier_host_public_cache[$host];
+        }
         $ips = [];
         if (function_exists('dns_get_record')) {
             $records = dns_get_record($host, DNS_A | DNS_AAAA);
@@ -8810,22 +8939,32 @@ final class AgentCart_ShopBridge {
 
         $ips = array_values(array_unique(array_filter($ips)));
         if (empty($ips)) {
+            self::$verifier_host_public_cache[$host] = false;
             return false;
         }
         foreach ($ips as $ip) {
             if (!self::payment_verifier_ip_is_public($ip)) {
+                self::$verifier_host_public_cache[$host] = false;
                 return false;
             }
         }
+        self::$verifier_host_public_cache[$host] = true;
         return true;
     }
 
     private static function payment_verifier_ip_is_public($ip) {
-        return (bool) filter_var(
-            trim((string) $ip),
-            FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
-        );
+        $ip = trim((string) $ip);
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            return false;
+        }
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+            $long = ip2long($ip);
+            // Reject RFC 6598 CGNAT (100.64.0.0/10) used by Kubernetes/VPC/Tailscale overlays.
+            if ($long !== false && (($long & 0xFFC00000) === 0x64400000)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static function payment_verifier_token() {
@@ -8858,16 +8997,38 @@ final class AgentCart_ShopBridge {
         return trim((string) get_option(self::X402_ASSET_OPTION, ''));
     }
 
+    private static function x402_asset_profile() {
+        $network = self::x402_network();
+        $asset_key = strtolower(self::x402_asset());
+        if ($network === '' || $asset_key === '' || !isset(self::X402_ASSETS[$network][$asset_key])) {
+            return null;
+        }
+        return self::X402_ASSETS[$network][$asset_key];
+    }
+
     private static function x402_asset_symbol() {
-        return self::X402_ASSETS['eip155:84532']['name'];
+        $profile = self::x402_asset_profile();
+        return $profile !== null ? $profile['symbol'] : 'USDC';
+    }
+
+    private static function x402_eip712_name() {
+        $profile = self::x402_asset_profile();
+        return $profile !== null ? $profile['name'] : 'USDC';
+    }
+
+    private static function x402_eip712_version() {
+        $profile = self::x402_asset_profile();
+        return $profile !== null ? $profile['version'] : '2';
     }
 
     private static function x402_asset_decimals() {
-        return self::X402_ASSETS['eip155:84532']['decimals'];
+        $profile = self::x402_asset_profile();
+        return $profile !== null ? $profile['decimals'] : 6;
     }
 
     private static function x402_asset_currency() {
-        return self::X402_ASSETS['eip155:84532']['currency'];
+        $profile = self::x402_asset_profile();
+        return $profile !== null ? $profile['currency'] : 'USD';
     }
 
     private static function x402_pay_to() {
@@ -8878,6 +9039,21 @@ final class AgentCart_ShopBridge {
             }
         }
         return trim((string) get_option(self::X402_PAY_TO_OPTION, ''));
+    }
+
+    private static function x402_escrow_contract() {
+        if (defined('AGENTCART_X402_ESCROW_CONTRACT')) {
+            $value = trim((string) AGENTCART_X402_ESCROW_CONTRACT);
+            if ($value !== '') {
+                return $value;
+            }
+        }
+        return trim((string) get_option(self::X402_ESCROW_CONTRACT_OPTION, ''));
+    }
+
+    private static function x402_effective_pay_to() {
+        $escrow = self::x402_escrow_contract();
+        return $escrow !== '' ? $escrow : self::x402_pay_to();
     }
 
 
@@ -9344,8 +9520,10 @@ final class AgentCart_ShopBridge {
                 'available' => self::x402_unavailable_reason() === '',
                 'network' => self::x402_network(),
                 'asset' => self::x402_asset(),
-                'pay_to' => self::x402_pay_to(),
-                'refund_policy' => 'unsupported_manual_only',
+                'pay_to' => self::x402_effective_pay_to(),
+                'merchant_payout' => self::x402_pay_to(),
+                'escrow_contract' => self::x402_escrow_contract() !== '' ? self::x402_escrow_contract() : null,
+                'refund_policy' => self::x402_escrow_contract() !== '' ? 'escrow_v3_auto_refund' : 'unsupported_manual_only',
             ],
         ];
     }

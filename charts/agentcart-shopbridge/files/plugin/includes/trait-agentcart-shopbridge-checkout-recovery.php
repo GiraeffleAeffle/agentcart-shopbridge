@@ -99,6 +99,11 @@ trait AgentCart_ShopBridge_Checkout_Recovery {
                 if (($verification['real_settlement_verified'] ?? false) !== true) {
                     return new WP_Error('agentcart_compensation_payment_unverified', 'Compensation requires verified real settlement.', ['status' => 409]);
                 }
+                $compensation_rail = self::normalize_payment_rail((string) ($verification['rail'] ?? ''));
+                $rail_error = self::validate_refund_payment_rail($order, $compensation_rail);
+                if (is_wp_error($rail_error)) {
+                    return $rail_error;
+                }
                 if ($state !== 'compensating') {
                     $order->update_meta_data('_agentcart_recovery_attempts', 0);
                 }
@@ -186,7 +191,9 @@ trait AgentCart_ShopBridge_Checkout_Recovery {
             $order->update_meta_data('_agentcart_checkout_error', 'recovery_interrupted');
             $order->save();
         } finally {
-            if ($attempts < 2) {
+            $refreshed = wc_get_order(intval($order_id));
+            $current_state = $refreshed ? (string) $refreshed->get_meta(AgentCart_ShopBridge_Checkout_Store::STATE_META, true) : '';
+            if ($attempts < 2 && in_array($current_state, ['verifying', 'verification_pending', 'payment_verified', 'compensating'], true)) {
                 AgentCart_ShopBridge_Checkout_Store::schedule($order_id, 300 * ($attempts + 1));
             }
         }
@@ -204,6 +211,9 @@ trait AgentCart_ShopBridge_Checkout_Recovery {
     }
 
     public static function operations_tick() {
+        if (!class_exists('WooCommerce')) {
+            return;
+        }
         $lock = self::connection_lock_name('operations', 'scheduler');
         if (is_wp_error(self::acquire_connection_lock($lock))) {
             return;
@@ -228,7 +238,7 @@ trait AgentCart_ShopBridge_Checkout_Recovery {
                     ],
                 ],
             ];
-            if (\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()) {
+            if (class_exists('\Automattic\WooCommerce\Utilities\OrderUtil') && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()) {
                 $orders = wc_get_orders($query);
             } else {
                 // Legacy WC_Order_Query does not support meta_query; use its authoritative posts store.

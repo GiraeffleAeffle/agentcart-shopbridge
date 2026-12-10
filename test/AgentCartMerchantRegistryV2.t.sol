@@ -305,4 +305,76 @@ contract AgentCartMerchantRegistryV2Test {
         registry.setWritesPaused(true);
         require(registry.writesPaused());
     }
+
+    function testUpdateCannotEvadePendingSuspension() public {
+        bytes32 id = _register();
+        vm.prank(A);
+        registry.suspend(id, REASON);
+        vm.prank(B);
+        registry.suspend(id, REASON);
+        // Same-hash update increments attestationGeneration but must not invalidate pending suspension.
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(SHOP);
+        registry.update(id, HASH, URI);
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(A);
+        registry.suspend(id, REASON);
+        require(registry.record(id).status == Registry.Status.Suspended);
+    }
+
+    function testPromptAppealReviewExecutesAfterWaitWithoutVoteExpiry() public {
+        bytes32 id = _register();
+        _slash(id);
+        vm.prank(SHOP);
+        registry.appealSlash(id, keccak256("appeal evidence"));
+        // Validators review the appeal immediately during the 7-day window.
+        vm.warp(block.timestamp + 1 hours);
+        vm.prank(A);
+        registry.reviewAppeal(id);
+        vm.prank(B);
+        registry.reviewAppeal(id);
+        // After the 7-day appeal wait, execution must succeed without votes expiring.
+        vm.warp(block.timestamp + 7 days);
+        registry.executeSlash(id);
+        require(token.balanceOf(BUYER) == 60 && registry.blockedEntities(ENTITY));
+    }
+
+    function testEmergencyQuarantineBlocksEligibilityImmediatelyAndAutoExpires() public {
+        bytes32 id = _register();
+        vm.prank(A);
+        registry.quarantine(id, REASON);
+        (bool eligible,,,) = registry.eligibility(id);
+        require(eligible, "single validator cannot quarantine");
+        vm.prank(B);
+        registry.quarantine(id, REASON);
+        (eligible,,,) = registry.eligibility(id);
+        require(!eligible, "quorum quarantine must take effect immediately");
+        require(registry.bondBalance(id) == 100 && registry.record(id).status == Registry.Status.Active);
+        vm.warp(block.timestamp + 3 days);
+        (eligible,,,) = registry.eligibility(id);
+        require(eligible, "emergency quarantine must auto-expire");
+    }
+
+    function testRaisingAttestationThresholdPreservesExistingAdmissions() public {
+        bytes32 id = _register();
+        registry.scheduleGovernanceAction(registry.attestationThresholdActionHash(3));
+        vm.warp(block.timestamp + 2 days);
+        registry.setAttestationThreshold(3);
+        (bool eligible,,,) = registry.eligibility(id);
+        require(eligible, "raising threshold must not invalidate prior admissions");
+    }
+
+    function testBlacklistedBeneficiaryCreditsClaimablePayoutWithoutBlockingSlash() public {
+        bytes32 id = _register();
+        _slash(id);
+        vm.warp(block.timestamp + 2 days);
+        token.setFailTransfer(true);
+        registry.executeSlash(id);
+        require(registry.blockedEntities(ENTITY) && registry.record(id).status == Registry.Status.Revoked);
+        require(registry.claimablePayouts(BUYER) == 60 && registry.bondBalance(id) == 40);
+        token.setFailTransfer(false);
+        vm.prank(BUYER);
+        registry.claimPayout(BUYER);
+        require(token.balanceOf(BUYER) == 60 && registry.claimablePayouts(BUYER) == 0);
+    }
 }

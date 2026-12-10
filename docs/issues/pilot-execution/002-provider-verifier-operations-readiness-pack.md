@@ -1,6 +1,6 @@
 # Provider verifier operations readiness pack
 
-GitHub issue: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/18
+GitHub issue: https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/18
 
 ## What to build
 

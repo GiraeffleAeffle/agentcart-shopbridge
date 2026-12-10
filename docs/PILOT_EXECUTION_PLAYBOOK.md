@@ -61,7 +61,7 @@ python3 scripts/build-beta-release-decision.py \
   --report pilot-evidence-report.json \
   --decision no-go \
   --operator "<name>" \
-  --follow-up-issue "https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/<id>" \
+  --follow-up-issue "https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/<id>" \
   --out pilot-release-decision.md
 ```
 

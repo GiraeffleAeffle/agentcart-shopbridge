@@ -1,6 +1,6 @@
 # Pilot execution playbook and dry-run evidence package
 
-GitHub issue: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/17
+GitHub issue: https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/17
 
 ## What to build
 

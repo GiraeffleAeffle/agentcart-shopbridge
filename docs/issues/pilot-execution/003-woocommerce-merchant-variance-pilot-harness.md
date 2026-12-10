@@ -1,6 +1,6 @@
 # WooCommerce merchant-variance pilot harness
 
-GitHub issue: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/19
+GitHub issue: https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/19
 
 ## What to build
 

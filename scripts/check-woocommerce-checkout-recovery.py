@@ -15,9 +15,9 @@ def main():
     if not args.project.startswith('shopbridge-recovery-'):
         parser.error('Use a dedicated shopbridge-recovery-* project seeded for this test.')
     base = ['docker', 'compose', '-p', args.project, '-f', str(ROOT / 'demo/woocommerce/docker-compose.yml'),
-            'run', '--rm', '--no-deps', '--entrypoint', 'wp', '-e', 'AGENTCART_CHECKOUT_INTEGRATION=1',
+            'run', '--rm', '--no-deps', '--entrypoint', 'php', '-e', 'AGENTCART_CHECKOUT_INTEGRATION=1',
             '-v', f'{ROOT / "woocommerce-shopbridge/tests"}:/tests:ro']
-    tail = ['wpcli', 'eval-file', '/tests/integration-checkout-recovery.php', '--allow-root']
+    tail = ['wpcli', '-d', 'memory_limit=512M', '/usr/local/bin/wp', 'eval-file', '/tests/integration-checkout-recovery.php', '--allow-root']
     def command(**env):
         return base + [value for key, val in env.items() for value in ('-e', f'{key}={val}')] + tail
     # Restrict the environment to selecting this test stack; credentials in the

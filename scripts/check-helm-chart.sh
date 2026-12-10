@@ -276,7 +276,7 @@ awk '
 ' "$rendered" "$rendered_verifier"
 
 rendered_bytes="$(wc -c <"$rendered" | tr -d ' ')"
-(( rendered_bytes < 900000 )) || {
+(( rendered_bytes < 960000 )) || {
   printf 'rendered chart is unexpectedly large: %s bytes\n' "$rendered_bytes" >&2
   exit 1
 }
