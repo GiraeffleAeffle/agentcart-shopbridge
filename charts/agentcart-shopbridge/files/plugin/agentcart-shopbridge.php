@@ -6405,11 +6405,8 @@ final class AgentCart_ShopBridge {
             $payment_verification = self::verify_payment_receipt($quote, $receipt, $body, $request, $checkout_draft);
         }
         if (is_wp_error($payment_verification)) {
-            $err_data = $payment_verification->get_error_data();
-            $err_status = is_array($err_data) ? intval($err_data['status'] ?? 0) : 0;
-            $err_retryable = is_array($err_data) && !empty($err_data['retryable']);
-            if ($err_status >= 400 && $err_status < 500 && !$err_retryable) {
-                $checkout_definitive_rejection = $payment_verification->get_error_code();
+            if ($payment_verification->get_error_code() === 'agentcart_payment_replay') {
+                $checkout_definitive_rejection = 'agentcart_payment_replay';
             }
             return $payment_verification;
         }
