@@ -3,6 +3,10 @@ set -euo pipefail
 
 cd /var/www/html
 
+wp() {
+  php -d memory_limit=512M /usr/local/bin/wp "$@"
+}
+
 if [ "${AGENTCART_REQUIRE_DEPLOYMENT_SECRETS:-0}" = "1" ]; then
   for required_name in \
     WOO_PUBLIC_URL \

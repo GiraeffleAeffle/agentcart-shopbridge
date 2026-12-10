@@ -45,7 +45,8 @@ printf 'Preparing WordPress, WooCommerce, and ShopBridge...\n'
 "${compose_cmd[@]}" run --rm wpcli
 
 printf 'Installing official Plugin Check plugin...\n'
-"${compose_cmd[@]}" run --rm --entrypoint wp wpcli \
+"${compose_cmd[@]}" run --rm --entrypoint php wpcli \
+  -d memory_limit=512M /usr/local/bin/wp \
   plugin install plugin-check --activate --allow-root
 
 printf 'Running official WordPress Plugin Check...\n'

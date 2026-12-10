@@ -17,7 +17,7 @@ run_id="$(basename "$X402_E2E_TMP" | tr '[:upper:].' '[:lower:]-')"
 project="$run_id"
 export X402_E2E_IMAGE="shopbridge-x402-e2e:$run_id"
 compose=(docker compose --env-file /dev/null -p "$project" -f "$root/demo/woocommerce/docker-compose.yml" -f "$root/demo/woocommerce/x402-e2e/compose.yml")
-wp() { "${compose[@]}" run --rm -T --no-deps --entrypoint wp wpcli "$@" --allow-root; }
+wp() { "${compose[@]}" run --rm -T --no-deps --entrypoint php wpcli -d memory_limit=512M /usr/local/bin/wp "$@" --allow-root; }
 restore_timeout=0
 cleanup() {
   local status=$?

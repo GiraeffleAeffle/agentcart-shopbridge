@@ -18,7 +18,7 @@ for attempt in $(seq 1 30); do
   sleep 2
 done
 "${compose[@]}" run --rm wpcli
-wp() { "${compose[@]}" run --rm --no-deps --entrypoint wp wpcli "$@" --allow-root; }
+wp() { "${compose[@]}" run --rm --no-deps --entrypoint php wpcli -d memory_limit=512M /usr/local/bin/wp "$@" --allow-root; }
 wp config set AGENTCART_PAYMENT_VERIFIER_URL https://verifier.example.com/verify
 wp config set AGENTCART_ALLOW_PRIVATE_PAYMENT_VERIFIER_URL true --raw
 wp wc hpos sync
