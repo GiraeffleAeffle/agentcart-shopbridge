@@ -2121,21 +2121,25 @@ class ShopBridgeRegistryAdapter:
         if params:
             separator = "&" if "?" in url else "?"
             url += separator + urllib.parse.urlencode({key: value for key, value in params.items() if value is not None})
-        body = None
+        parsed_origin = urllib.parse.urlsplit(self.origin)
+        parsed_url = urllib.parse.urlsplit(url)
+        if parsed_url.scheme not in {"http", "https"} or parsed_url.netloc.lower() != parsed_origin.netloc.lower():
+            raise UpstreamError(f"ShopBridge registry endpoint escaped verified merchant origin: {url}")
+        allow_private = registry_trust.local_or_private_host(parsed_origin.hostname)
         headers = {"Accept": "application/json", **(extra_headers or {})}
-        if payload is not None:
-            body = json.dumps(payload, default=json_default).encode()
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-                return json.loads(raw) if raw else None
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            raise UpstreamError(f"ShopBridge registry HTTP {exc.code} for {url}", detail=detail) from exc
-        except urllib.error.URLError as exc:
-            raise UpstreamError(f"ShopBridge registry request failed for {url}", detail=str(exc)) from exc
+            return safe_http.request_json(
+                url,
+                method=method,
+                payload=json.loads(json.dumps(payload, default=json_default)) if payload is not None else None,
+                headers=headers,
+                timeout_seconds=timeout,
+                allow_private=allow_private,
+            )
+        except safe_http.SafeHttpError as exc:
+            if exc.code == "upstream_http_error":
+                raise UpstreamError(f"ShopBridge registry HTTP {exc.status} for {url}", detail=exc.detail) from exc
+            raise UpstreamError(f"ShopBridge registry request failed for {url}: {exc.code}", detail=exc.detail) from exc
 
 
 class PaymentProvider:
@@ -2312,6 +2316,8 @@ class AgentCartService:
         self.adapters = self.build_adapters()
         self.payment_provider = self.build_payment_provider()
         self.lock = threading.RLock()
+        self.hosted_registry_lock = threading.RLock()
+        self.order_refund_locks: dict[str, threading.Lock] = {}
         self.state = self.load_state()
         self.ensure_state_shape()
 
@@ -2679,7 +2685,9 @@ class AgentCartService:
         if not self.config.hosted_registry_enabled:
             raise Forbidden("hosted registry is disabled")
         self.config.hosted_registry_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config.hosted_registry_path.with_name(self.config.hosted_registry_path.name + ".tmp")
+        tmp = self.config.hosted_registry_path.with_name(
+            f"{self.config.hosted_registry_path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        )
         tmp.write_text(json.dumps(store, indent=2, sort_keys=True, default=json_default) + "\n", encoding="utf-8")
         tmp.replace(self.config.hosted_registry_path)
 
@@ -3173,50 +3181,51 @@ class AgentCartService:
         verification = entry.get("verification") if isinstance(entry.get("verification"), dict) else {}
         state = str(verification.get("state") or "rejected")
         now = isoformat(utcnow())
-        store = self.read_hosted_registry_store()
-        revoked_hashes = self.hosted_registry_revoked_hashes(store)
-        merchant_id = str(record.get("merchant_id") or "")
-        domain = str(record.get("domain") or "").lower()
+        with self.hosted_registry_lock:
+            store = self.read_hosted_registry_store()
+            revoked_hashes = self.hosted_registry_revoked_hashes(store)
+            merchant_id = str(record.get("merchant_id") or "")
+            domain = str(record.get("domain") or "").lower()
 
-        entries = []
-        replaced_existing_record = False
-        for existing in store.get("entries", []):
-            if not isinstance(existing, dict):
-                continue
-            existing_merchant_id = str(existing.get("merchant_id") or "")
-            existing_domain = str(existing.get("domain") or "").lower()
-            if existing_merchant_id == merchant_id and (not domain or not existing_domain or existing_domain == domain):
-                replaced_existing_record = True
-                continue
-            entries.append(existing)
-        entries.append(record)
-        store["entries"] = entries
-        store["updated_at"] = now
-        publication_state = "revoked" if record_hash in revoked_hashes else state
-        store["submissions"] = self.trim_hosted_registry_submissions(
-            store.get("submissions", [])
-            + [
-                self.hosted_registry_submission_summary(
-                    operation="upsert",
-                    payload=payload,
-                    record_hash=record_hash,
-                    record=record,
-                    state=publication_state,
-                )
-            ]
-        )
-        transparency_event = self.append_hosted_registry_transparency_event(
-            store,
-            operation="refresh" if replaced_existing_record else "submit",
-            payload=payload,
-            record_hash=record_hash,
-            merchant_id=merchant_id,
-            domain=str(record.get("domain") or ""),
-            state=publication_state,
-            created_at=now,
-            record=record,
-        )
-        self.write_hosted_registry_store(store)
+            entries = []
+            replaced_existing_record = False
+            for existing in store.get("entries", []):
+                if not isinstance(existing, dict):
+                    continue
+                existing_merchant_id = str(existing.get("merchant_id") or "")
+                existing_domain = str(existing.get("domain") or "").lower()
+                if existing_merchant_id == merchant_id and (not domain or not existing_domain or existing_domain == domain):
+                    replaced_existing_record = True
+                    continue
+                entries.append(existing)
+            entries.append(record)
+            store["entries"] = entries
+            store["updated_at"] = now
+            publication_state = "revoked" if record_hash in revoked_hashes else state
+            store["submissions"] = self.trim_hosted_registry_submissions(
+                store.get("submissions", [])
+                + [
+                    self.hosted_registry_submission_summary(
+                        operation="upsert",
+                        payload=payload,
+                        record_hash=record_hash,
+                        record=record,
+                        state=publication_state,
+                    )
+                ]
+            )
+            transparency_event = self.append_hosted_registry_transparency_event(
+                store,
+                operation="refresh" if replaced_existing_record else "submit",
+                payload=payload,
+                record_hash=record_hash,
+                merchant_id=merchant_id,
+                domain=str(record.get("domain") or ""),
+                state=publication_state,
+                created_at=now,
+                record=record,
+            )
+            self.write_hosted_registry_store(store)
         self.refresh_registry_adapters()
         return {
             "schema": "agentcart.hosted_registry_result.v1",
@@ -3246,55 +3255,56 @@ class AgentCartService:
         now = isoformat(utcnow())
         merchant_id = str((record or {}).get("merchant_id") or payload.get("merchant_id") or "")
         domain = str((record or {}).get("domain") or payload.get("domain") or "")
-        store = self.read_hosted_registry_store()
-        revocations = [
-            item
-            for item in store.get("revocations", [])
-            if isinstance(item, dict) and str(item.get("record_hash") or item.get("registry_record_hash") or "") != record_hash
-        ]
-        revocation = {
-            "schema": "agentcart.hosted_registry_revocation.v1",
-            "record_hash": record_hash,
-            "merchant_id": merchant_id,
-            "domain": domain,
-            "revoked_at": now,
-            "reason": str(payload.get("reason") or "merchant_admin_revoke"),
-            "source": "hosted_registry_submission",
-            "request_hash": canonical_json_hash(payload),
-        }
-        revocations.append(revocation)
-        store["revocations"] = revocations
-        store["entries"] = [
-            item
-            for item in store.get("entries", [])
-            if isinstance(item, dict) and registry_record_hash(item) != record_hash
-        ]
-        store["updated_at"] = now
-        store["submissions"] = self.trim_hosted_registry_submissions(
-            store.get("submissions", [])
-            + [
-                self.hosted_registry_submission_summary(
-                    operation="revoke",
-                    payload=payload,
-                    record_hash=record_hash,
-                    record=record,
-                    state="revoked",
-                )
+        with self.hosted_registry_lock:
+            store = self.read_hosted_registry_store()
+            revocations = [
+                item
+                for item in store.get("revocations", [])
+                if isinstance(item, dict) and str(item.get("record_hash") or item.get("registry_record_hash") or "") != record_hash
             ]
-        )
-        transparency_event = self.append_hosted_registry_transparency_event(
-            store,
-            operation="revoke",
-            payload=payload,
-            record_hash=record_hash,
-            merchant_id=merchant_id,
-            domain=domain,
-            state="revoked",
-            created_at=now,
-            record=record,
-            revocation=revocation,
-        )
-        self.write_hosted_registry_store(store)
+            revocation = {
+                "schema": "agentcart.hosted_registry_revocation.v1",
+                "record_hash": record_hash,
+                "merchant_id": merchant_id,
+                "domain": domain,
+                "revoked_at": now,
+                "reason": str(payload.get("reason") or "merchant_admin_revoke"),
+                "source": "hosted_registry_submission",
+                "request_hash": canonical_json_hash(payload),
+            }
+            revocations.append(revocation)
+            store["revocations"] = revocations
+            store["entries"] = [
+                item
+                for item in store.get("entries", [])
+                if isinstance(item, dict) and registry_record_hash(item) != record_hash
+            ]
+            store["updated_at"] = now
+            store["submissions"] = self.trim_hosted_registry_submissions(
+                store.get("submissions", [])
+                + [
+                    self.hosted_registry_submission_summary(
+                        operation="revoke",
+                        payload=payload,
+                        record_hash=record_hash,
+                        record=record,
+                        state="revoked",
+                    )
+                ]
+            )
+            transparency_event = self.append_hosted_registry_transparency_event(
+                store,
+                operation="revoke",
+                payload=payload,
+                record_hash=record_hash,
+                merchant_id=merchant_id,
+                domain=domain,
+                state="revoked",
+                created_at=now,
+                record=record,
+                revocation=revocation,
+            )
+            self.write_hosted_registry_store(store)
         self.refresh_registry_adapters()
         return {
             "schema": "agentcart.hosted_registry_result.v1",
@@ -8537,27 +8547,48 @@ separate human confirmation.
         headers_extra: dict[str, str] | None = None,
         timeout: int = 10,
     ) -> Any:
-        body = None
+        return self._http_json_safe(
+            url,
+            method=method,
+            token=token,
+            payload=payload,
+            headers_extra=headers_extra,
+            timeout=timeout,
+            allow_private=True,
+        )
+
+    def _http_json_safe(
+        self,
+        url: str,
+        *,
+        method: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+        headers_extra: dict[str, str] | None = None,
+        timeout: int = 10,
+        allow_private: bool = False,
+    ) -> Any:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise UpstreamError(f"upstream URL must be http(s): {url}")
         headers = {"Accept": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         if headers_extra:
             headers.update(headers_extra)
-        if payload is not None:
-            body = json.dumps(payload, default=json_default).encode()
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-                if not raw:
-                    return None
-                return json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")
-            raise UpstreamError(f"upstream HTTP {exc.code} for {url}", detail=detail) from exc
-        except urllib.error.URLError as exc:
-            raise UpstreamError(f"upstream request failed for {url}", detail=str(exc)) from exc
+            return safe_http.request_json(
+                url,
+                method=method,
+                payload=json.loads(json.dumps(payload, default=json_default)) if payload is not None else None,
+                headers=headers,
+                timeout_seconds=timeout,
+                allow_private=allow_private,
+            )
+        except safe_http.SafeHttpError as exc:
+            if exc.code == "upstream_http_error":
+                raise UpstreamError(f"upstream HTTP {exc.status} for {url}", detail=exc.detail) from exc
+            raise UpstreamError(f"upstream request failed for {url}: {exc.code}", detail=exc.detail) from exc
 
     def registry_http_json(self, url: str, *, timeout: int = 10) -> dict[str, Any]:
         allow_private = bool_env("AGENTCART_ALLOW_PRIVATE_REGISTRY_URLS", False)
@@ -8656,6 +8687,10 @@ separate human confirmation.
 
         challenge_id = self.payment_provider.parse_authorization(authorization)
         with self.lock:
+            existing_order_id = self.state["idempotency"].get(idempotency_key)
+            if existing_order_id:
+                order = self.state["orders"][existing_order_id]
+                return 200, {}, {"idempotent_replay": True, "order": order}
             challenge = self.state["challenges"].get(challenge_id)
             if not challenge:
                 raise Forbidden("payment challenge is unknown")
@@ -8694,15 +8729,18 @@ separate human confirmation.
 
     def require_checkout_ready(self, quote: dict[str, Any], approval: dict[str, Any]) -> None:
         self.quote_payment_destination(quote)
+        if quote.get("consumed_at") or quote.get("order_id"):
+            raise Conflict("quote has already been used to create an order")
         if parse_time(quote["expires_at"]) < utcnow():
             raise Conflict("quote has expired")
         if approval["quote_id"] != quote["id"]:
             raise BadRequest("approval does not belong to quote")
+        if approval.get("consumed_at") or approval.get("order_id"):
+            raise Conflict("approval has already been used to create an order")
         if approval["state"] != "approved":
             raise Forbidden(f"approval is {approval['state']}")
-        if self.quote_payment_destination(quote).get("rail") == "x402-compatible":
-            if approval.get("approval_hash") != canonical_json_hash(self.approval_material_for_quote(quote)):
-                raise Forbidden("approval_hash does not match the current quote approval packet")
+        if approval.get("approval_hash") != canonical_json_hash(self.approval_material_for_quote(quote)):
+            raise Forbidden("approval_hash does not match the current quote approval packet")
 
     def create_payment_challenge(
         self,
@@ -8857,6 +8895,11 @@ separate human confirmation.
             )
         for item in quote["items"]:
             self.state["stock"][item["product_id"]] = int(self.state["stock"][item["product_id"]]) - int(item["quantity"])
+        consumed_at = isoformat(utcnow())
+        approval["consumed_at"] = consumed_at
+        approval["order_id"] = order_id
+        quote["consumed_at"] = consumed_at
+        quote["order_id"] = order_id
         self.state["orders"][order_id] = order
         self.state["idempotency"][idempotency_key] = order_id
         self.save_state()
@@ -9121,13 +9164,35 @@ separate human confirmation.
                     "reason": "merchant order status URL or status token is missing",
                 },
             }
-        status = self.http_json(
-            status_url,
-            method="GET",
-            token="",
-            headers_extra={"X-AgentCart-Order-Token": status_token},
-            timeout=10,
+        parsed_status_url = urllib.parse.urlsplit(status_url)
+        if parsed_status_url.scheme not in {"http", "https"} or not parsed_status_url.netloc:
+            raise UpstreamError("merchant order status_url must be a valid http(s) URL")
+        adapter = self.adapters.get(str(order.get("merchant_id") or ""))
+        expected_origin = str(getattr(adapter, "origin", "") or getattr(self.config, "woo_url", "") or "").strip()
+        if expected_origin:
+            parsed_expected = urllib.parse.urlsplit(expected_origin)
+            if parsed_expected.netloc and parsed_status_url.netloc.lower() != parsed_expected.netloc.lower():
+                raise UpstreamError("merchant order status_url host does not match verified merchant origin")
+        allow_private = registry_trust.local_or_private_host(parsed_status_url.hostname) and (
+            bool(expected_origin) and registry_trust.local_or_private_host(urllib.parse.urlsplit(expected_origin).hostname)
         )
+        if getattr(self.http_json, "__func__", None) is AgentCartService.http_json:
+            status = self._http_json_safe(
+                status_url,
+                method="GET",
+                token="",
+                headers_extra={"X-AgentCart-Order-Token": status_token},
+                timeout=10,
+                allow_private=allow_private,
+            )
+        else:
+            status = self.http_json(
+                status_url,
+                method="GET",
+                token="",
+                headers_extra={"X-AgentCart-Order-Token": status_token},
+                timeout=10,
+            )
         if not isinstance(status, dict):
             raise UpstreamError("merchant order status response was not an object")
 
@@ -9587,91 +9652,94 @@ separate human confirmation.
             raise BadRequest("refund_idempotency_key, idempotency_key, requested_reference, or Idempotency-Key header is required for refunds")
         request_hash = self.refund_request_hash(order_id, request)
         with self.lock:
-            order = json.loads(json.dumps(self.get_order(order_id), default=json_default))
-            replay = self.state.setdefault("refund_idempotency", {}).get(idempotency_key)
-            if isinstance(replay, dict):
-                if str(replay.get("order_id") or "") != order_id:
-                    raise Conflict("refund idempotency key is already bound to a different order")
-                expected_request_hash = self.refund_request_hash(order_id, request, persisted=replay)
-                if not expected_request_hash or str(replay.get("request_hash") or "") != expected_request_hash:
-                    raise Conflict("refund idempotency key is already bound to a different refund request")
-                refund = self.existing_refund_for_idempotency(order, str(replay.get("refund_id") or ""))
-                if not refund:
-                    raise Conflict("refund idempotency key points to a missing refund record")
-                order["aftercare_state"] = self.aftercare_state(order)
-                return {"idempotent_replay": True, "order": order, "refund": refund}
-        remaining_refundable_cents = self.remaining_refundable_cents(order)
-        if remaining_refundable_cents <= 0:
-            raise Conflict("order has no refundable amount remaining")
-        amount_cents = safe_int(
-            request.get("amount_cents", remaining_refundable_cents),
-            field="amount_cents",
-            minimum=1,
-            maximum=max(1, remaining_refundable_cents),
-        )
-        reason = str(request.get("reason") or "Hackathon demo refund through WooCommerce ShopBridge").strip()
-        rail = str(request.get("rail") or order.get("payment_receipt", {}).get("method") or "agentcart-demo")
-        adapter = self.adapter_for_merchant(order["merchant_id"])
-        merchant_refund = adapter.create_merchant_refund(
-            order,
-            {
-                "amount_cents": amount_cents,
-                "reason": reason,
-                "rail": rail,
-                "idempotency_key": idempotency_key,
-                "refund_idempotency_key": idempotency_key,
-                "requested_reference": str(request.get("requested_reference") or idempotency_key),
-            },
-        )
-        refund_evidence = self.provider_refund_evidence(
-            merchant_refund,
-            expected_amount_cents=amount_cents,
-            expected_currency=str(order.get("currency") or "EUR"),
-            expected_rail=rail,
-        )
-        refund = {
-            "id": f"refund_{uuid.uuid4().hex[:12]}",
-            "order_id": order_id,
-            "merchant_order_id": order.get("merchant_order_id"),
-            "merchant_refund_id": str(merchant_refund.get("refund_id") or merchant_refund.get("id") or ""),
-            "state": str(merchant_refund.get("state") or "refund_recorded"),
-            "amount_cents": int(merchant_refund.get("amount_cents") or amount_cents),
-            "currency": str(merchant_refund.get("currency") or order.get("currency") or "EUR"),
-            "rail": str(merchant_refund.get("rail") or rail),
-            "reason": reason,
-            "idempotency_key": idempotency_key,
-            "requested_reference": str(request.get("requested_reference") or idempotency_key),
-            "real_refund_verified": refund_evidence["real_refund_verified"],
-            "refund_reference": refund_evidence["refund_reference"],
-            "provider": refund_evidence["provider"],
-            "verification_mode": refund_evidence["verification_mode"],
-            "verification_state": refund_evidence["verification_state"],
-            "replay_reference": refund_evidence["replay_reference"],
-            "replay_request_hash": refund_evidence["replay_request_hash"],
-            "refund_status": refund_evidence["refund_status"],
-            "original_transaction_reference": refund_evidence["original_transaction_reference"],
-            "merchant_refund": merchant_refund,
-            "created_at": isoformat(utcnow()),
-        }
-        with self.lock:
-            current_order = self.state["orders"][order_id]
-            refunds = current_order.setdefault("refunds", [])
-            refunds.append(refund)
-            current_order["refund_state"] = (
-                "rail_refund_verified" if refund["real_refund_verified"] else "demo_refund_recorded"
+            order_lock = self.order_refund_locks.setdefault(order_id, threading.Lock())
+        with order_lock:
+            with self.lock:
+                order = json.loads(json.dumps(self.get_order(order_id), default=json_default))
+                replay = self.state.setdefault("refund_idempotency", {}).get(idempotency_key)
+                if isinstance(replay, dict):
+                    if str(replay.get("order_id") or "") != order_id:
+                        raise Conflict("refund idempotency key is already bound to a different order")
+                    expected_request_hash = self.refund_request_hash(order_id, request, persisted=replay)
+                    if not expected_request_hash or str(replay.get("request_hash") or "") != expected_request_hash:
+                        raise Conflict("refund idempotency key is already bound to a different refund request")
+                    refund = self.existing_refund_for_idempotency(order, str(replay.get("refund_id") or ""))
+                    if not refund:
+                        raise Conflict("refund idempotency key points to a missing refund record")
+                    order["aftercare_state"] = self.aftercare_state(order)
+                    return {"idempotent_replay": True, "order": order, "refund": refund}
+                remaining_refundable_cents = self.remaining_refundable_cents(order)
+                if remaining_refundable_cents <= 0:
+                    raise Conflict("order has no refundable amount remaining")
+                amount_cents = safe_int(
+                    request.get("amount_cents", remaining_refundable_cents),
+                    field="amount_cents",
+                    minimum=1,
+                    maximum=max(1, remaining_refundable_cents),
+                )
+            reason = str(request.get("reason") or "Hackathon demo refund through WooCommerce ShopBridge").strip()
+            rail = str(request.get("rail") or order.get("payment_receipt", {}).get("method") or "agentcart-demo")
+            adapter = self.adapter_for_merchant(order["merchant_id"])
+            merchant_refund = adapter.create_merchant_refund(
+                order,
+                {
+                    "amount_cents": amount_cents,
+                    "reason": reason,
+                    "rail": rail,
+                    "idempotency_key": idempotency_key,
+                    "refund_idempotency_key": idempotency_key,
+                    "requested_reference": str(request.get("requested_reference") or idempotency_key),
+                },
             )
-            current_order["state"] = "refund_recorded"
-            current_order["aftercare_state"] = self.aftercare_state(current_order)
-            self.state.setdefault("refund_idempotency", {})[idempotency_key] = {
+            refund_evidence = self.provider_refund_evidence(
+                merchant_refund,
+                expected_amount_cents=amount_cents,
+                expected_currency=str(order.get("currency") or "EUR"),
+                expected_rail=rail,
+            )
+            refund = {
+                "id": f"refund_{uuid.uuid4().hex[:12]}",
                 "order_id": order_id,
-                "refund_id": refund["id"],
-                "request_hash": request_hash,
-                "canonicalization": "shopbridge-json-v1",
-                "created_at": refund["created_at"],
+                "merchant_order_id": order.get("merchant_order_id"),
+                "merchant_refund_id": str(merchant_refund.get("refund_id") or merchant_refund.get("id") or ""),
+                "state": str(merchant_refund.get("state") or "refund_recorded"),
+                "amount_cents": int(merchant_refund.get("amount_cents") or amount_cents),
+                "currency": str(merchant_refund.get("currency") or order.get("currency") or "EUR"),
+                "rail": str(merchant_refund.get("rail") or rail),
+                "reason": reason,
+                "idempotency_key": idempotency_key,
+                "requested_reference": str(request.get("requested_reference") or idempotency_key),
+                "real_refund_verified": refund_evidence["real_refund_verified"],
+                "refund_reference": refund_evidence["refund_reference"],
+                "provider": refund_evidence["provider"],
+                "verification_mode": refund_evidence["verification_mode"],
+                "verification_state": refund_evidence["verification_state"],
+                "replay_reference": refund_evidence["replay_reference"],
+                "replay_request_hash": refund_evidence["replay_request_hash"],
+                "refund_status": refund_evidence["refund_status"],
+                "original_transaction_reference": refund_evidence["original_transaction_reference"],
+                "merchant_refund": merchant_refund,
+                "created_at": isoformat(utcnow()),
             }
-            current_order["updated_at"] = isoformat(utcnow())
-            self.save_state()
-            order_after = json.loads(json.dumps(current_order, default=json_default))
+            with self.lock:
+                current_order = self.state["orders"][order_id]
+                refunds = current_order.setdefault("refunds", [])
+                refunds.append(refund)
+                current_order["refund_state"] = (
+                    "rail_refund_verified" if refund["real_refund_verified"] else "demo_refund_recorded"
+                )
+                current_order["state"] = "refund_recorded"
+                current_order["aftercare_state"] = self.aftercare_state(current_order)
+                self.state.setdefault("refund_idempotency", {})[idempotency_key] = {
+                    "order_id": order_id,
+                    "refund_id": refund["id"],
+                    "request_hash": request_hash,
+                    "canonicalization": "shopbridge-json-v1",
+                    "created_at": refund["created_at"],
+                }
+                current_order["updated_at"] = isoformat(utcnow())
+                self.save_state()
+                order_after = json.loads(json.dumps(current_order, default=json_default))
 
         self.audit(
             "order.refund_recorded",
@@ -10178,14 +10246,14 @@ class AgentCartHandler(BaseHTTPRequestHandler):
 
         if path in {"/v1/registry/records", "/v1/registry/submissions"}:
             self.require_registry_submit_auth_if_configured()
-            raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            raw_body = self.read_bounded_body()
             payload = parse_json_body(raw_body)
             result = self.service.submit_hosted_registry_request(payload)
             self.send_json(result, status=201 if result.get("operation") == "upsert" else 200)
             return
 
         self.require_auth_if_configured()
-        raw_body = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+        raw_body = self.read_bounded_body()
         payload = parse_json_body(raw_body)
         if path == "/v1/demo/low-tea":
             self.send_json(self.service.demo_trigger_low_tea(), status=201)
@@ -10389,10 +10457,23 @@ class AgentCartHandler(BaseHTTPRequestHandler):
             cookie[cookie_name]["secure"] = True
         self.send_header("Set-Cookie", cookie.output(header="").strip())
 
+    def read_bounded_body(self, max_bytes: int = 1024 * 1024) -> bytes:
+        raw_length = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_length)
+        except ValueError as exc:
+            raise BadRequest("Content-Length header must be a non-negative integer") from exc
+        if length < 0:
+            raise BadRequest("Content-Length header must be non-negative")
+        if length > max_bytes:
+            raise AgentCartError("Request body exceeds maximum allowed size", status=413)
+        return self.rfile.read(length) if length else b""
+
     def send_security_headers(self, provided_headers: dict[str, str] | None = None) -> None:
         provided = {key.lower() for key in (provided_headers or {})}
         defaults = {
             "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
@@ -10530,7 +10611,10 @@ def proof_status_label(order: dict[str, Any]) -> str:
 def link_or_text(url: Any, label: str | None = None) -> str:
     if not url:
         return ""
-    url_text = str(url)
+    url_text = str(url).strip()
+    scheme = urllib.parse.urlsplit(url_text).scheme.lower()
+    if scheme not in {"http", "https"}:
+        return esc(label or url_text)
     return f"<a href=\"{esc(url_text)}\" target=\"_blank\" rel=\"noreferrer\">{esc(label or url_text)}</a>"
 
 

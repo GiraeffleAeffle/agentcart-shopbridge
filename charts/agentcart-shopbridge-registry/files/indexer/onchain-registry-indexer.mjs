@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import dns from "node:dns/promises";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import nodeHttp from "node:http";
 import nodeHttps from "node:https";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 import {
   createPublicClient,
@@ -751,6 +753,6 @@ async function main() {
   }
 }
 
-if (import.meta.url === new URL(process.argv[1], "file:").href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(fsSync.realpathSync(process.argv[1])).href) {
   await main();
 }

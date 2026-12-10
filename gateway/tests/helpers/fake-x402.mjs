@@ -45,7 +45,8 @@ export async function fakeX402({ facilitatorPort = 0, rpcPort = 0, uniqueTransac
       res.end(JSON.stringify({jsonrpc:'2.0',id:body.id,error:state.rpcError}));
       return;
     }
-    if(body.method==='eth_blockNumber') result=`0x${state.latestBlock.toString(16)}`;
+    if(body.method==='eth_chainId') result='0x14a34';
+    else if(body.method==='eth_blockNumber') result=`0x${state.latestBlock.toString(16)}`;
     else if(body.method==='eth_call') {
       const block = body.params[1];
       const used = state.authorizationStateOverrides[block]

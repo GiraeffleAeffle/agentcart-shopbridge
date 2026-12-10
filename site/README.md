@@ -79,7 +79,7 @@ and SHA-256 values. Do not edit rendered HTML or duplicate those values in page
 templates.
 
 1. Download the new tag’s `agentcart-release.json` from its GitHub release, for
-   example `https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/releases/download/v1.24.0/agentcart-release.json`.
+   example `https://github.com/GiraeffleAeffle/agentcart-shopbridge/releases/download/v1.24.0/agentcart-release.json`.
 2. Set `tag`, `version`, `release_url` and `manifest_url` for that exact tag.
 3. Copy the manifest’s `sha256` and `bytes` for `agentcart-shopbridge.zip` into
    `assets.plugin`, and for `shopbridge-direct-skill.zip` into `assets.skill`.

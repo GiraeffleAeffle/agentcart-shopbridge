@@ -6,14 +6,14 @@ GitHub issue bodies are mirrored in `docs/issues/production/`.
 
 | Slice | GitHub issue |
 | --- | --- |
-| Extract Merchant-Side External Verifier Client | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/1 |
-| Add WordPress/WooCommerce Endpoint Integration Harness | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/2 |
-| Unify Registry Verification Fixtures Across Service And Direct Skill | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/3 |
-| Introduce Approval And Audit Golden Fixtures | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/4 |
-| Define One Aftercare State Fixture Set | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/5 |
-| Merchant Rollback And Revocation Runbook | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/6 |
-| Add Production Verifier Store Adapter Decision And Prototype | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/7 |
-| Pilot Evidence Runner | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/8 |
+| Extract Merchant-Side External Verifier Client | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/1 |
+| Add WordPress/WooCommerce Endpoint Integration Harness | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/2 |
+| Unify Registry Verification Fixtures Across Service And Direct Skill | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/3 |
+| Introduce Approval And Audit Golden Fixtures | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/4 |
+| Define One Aftercare State Fixture Set | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/5 |
+| Merchant Rollback And Revocation Runbook | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/6 |
+| Add Production Verifier Store Adapter Decision And Prototype | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/7 |
+| Pilot Evidence Runner | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/8 |
 
 ## Pilot Execution Readiness Batch
 
@@ -24,11 +24,11 @@ GitHub issue bodies are mirrored in `docs/issues/pilot-execution/`.
 
 | Slice | GitHub issue |
 | --- | --- |
-| Pilot execution playbook and dry-run evidence package | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/17 |
-| Provider verifier operations readiness pack | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/18 |
-| WooCommerce merchant-variance pilot harness | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/19 |
-| Non-maintainer merchant setup walkthrough | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/20 |
-| External beta go/no-go release decision | https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/issues/21 |
+| Pilot execution playbook and dry-run evidence package | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/17 |
+| Provider verifier operations readiness pack | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/18 |
+| WooCommerce merchant-variance pilot harness | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/19 |
+| Non-maintainer merchant setup walkthrough | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/20 |
+| External beta go/no-go release decision | https://github.com/GiraeffleAeffle/agentcart-shopbridge/issues/21 |
 
 ## Slice 1: Extract Merchant-Side External Verifier Client
 

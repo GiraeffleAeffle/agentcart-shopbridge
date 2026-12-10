@@ -34,6 +34,7 @@ $agentcart_shopbridge_options = [
     'agentcart_shopbridge_x402_asset_decimals',
     'agentcart_shopbridge_x402_asset_currency',
     'agentcart_shopbridge_x402_pay_to',
+    'agentcart_shopbridge_x402_escrow_contract',
     'agentcart_shopbridge_x402_facilitator_url',
     'agentcart_shopbridge_x402_max_timeout_seconds',
     'agentcart_shopbridge_support_email',

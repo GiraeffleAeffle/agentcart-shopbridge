@@ -11,6 +11,7 @@ import Stripe from "stripe";
 import { Challenge, Receipt } from "mppx";
 import { Mppx, stripe as mppStripe } from "mppx/server";
 import {
+  canonicalReplayReference,
   claimSQLiteReplayReference,
   sqliteReplayStoreDiagnostics,
   sqliteReplayStoreWriteProbe,
@@ -133,9 +134,12 @@ const stripeClient = stripeSecretKey
   ? new Stripe(stripeSecretKey, { apiVersion: "2026-02-25.preview", timeout: 10000, maxNetworkRetries: 1 })
   : null;
 const memoryReplayStore = blankReplayStore();
+const MAX_VERIFIER_REQUEST_BYTES = 1024 * 1024;
+const MAX_ALERT_FINGERPRINTS = 500;
 const verifierStartedAt = new Date().toISOString();
 const verifierMetrics = blankVerifierMetrics();
 const verifierAlertState = { lastSentByFingerprint: new Map() };
+const replayJournalCountCache = { path: "", mtimeMs: -1, size: -1, count: 0 };
 
 function envFlag(value) {
   return ["1", "true", "yes", "on"].includes(String(value || "").trim().toLowerCase());
@@ -328,13 +332,39 @@ function operationFromRequest(url, payload) {
   return "unknown";
 }
 
+const knownMetricOperations = new Set([
+  "health",
+  "metrics",
+  "challenge",
+  "paid",
+  "payment",
+  "charge",
+  "refund",
+  "capabilities",
+  "refund_reconciliation",
+  "unknown",
+]);
+const knownMetricRails = new Set(["stripe-card-mpp", "tempo-mpp", "x402-compatible", "none", "unknown"]);
+
+function recordAlertFingerprintTimestamp(fingerprint, timestamp) {
+  verifierAlertState.lastSentByFingerprint.delete(fingerprint);
+  verifierAlertState.lastSentByFingerprint.set(fingerprint, timestamp);
+  while (verifierAlertState.lastSentByFingerprint.size > MAX_ALERT_FINGERPRINTS) {
+    const oldest = verifierAlertState.lastSentByFingerprint.keys().next().value;
+    if (oldest === undefined) break;
+    verifierAlertState.lastSentByFingerprint.delete(oldest);
+  }
+}
+
 function railFromPayloadOrBody(payload, body) {
   const expected = payload.expected && typeof payload.expected === "object" ? payload.expected : {};
   const receipt =
     payload.payment_receipt && typeof payload.payment_receipt === "object" ? payload.payment_receipt : {};
   const refund = payload.refund && typeof payload.refund === "object" ? payload.refund : {};
   const raw = body?.rail || expected.rail || receipt.rail || receipt.method || receipt.provider || refund.rail || payload.rail || "";
-  return raw ? normalizeRail(raw) : "none";
+  if (!raw) return "none";
+  const normalized = normalizeRail(raw);
+  return knownMetricRails.has(normalized) ? normalized : "unknown";
 }
 
 function quoteHashFromPayloadOrBody(payload, body) {
@@ -496,7 +526,7 @@ async function deliverVerifierAlert(alert) {
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`webhook returned HTTP ${response.status}`);
-    verifierAlertState.lastSentByFingerprint.set(fingerprint, now);
+    recordAlertFingerprintTimestamp(fingerprint, now);
     verifierMetrics.alerts.sent += 1;
     const delivery = {
       schema: "agentcart.verifier_alert_delivery.v1",
@@ -510,6 +540,7 @@ async function deliverVerifierAlert(alert) {
     verifierMetrics.alerts.last_delivery = delivery;
     return delivery;
   } catch (error) {
+    recordAlertFingerprintTimestamp(fingerprint, now);
     verifierMetrics.alerts.failed += 1;
     const delivery = {
       schema: "agentcart.verifier_alert_delivery.v1",
@@ -532,7 +563,8 @@ async function recordVerifierResponse(request, url, payload, response, startedNs
   if (url.pathname === "/metrics" || url.pathname === "/metrics.json") return;
   const body = await responseJsonOrNull(response);
   const latencyMs = latencyMsSince(startedNs);
-  const operation = operationFromRequest(url, payload);
+  const rawOperation = operationFromRequest(url, payload);
+  const operation = knownMetricOperations.has(rawOperation) ? rawOperation : "unknown";
   const rail = railFromPayloadOrBody(payload, body);
   const outcome = outcomeFromResponse(response, body);
   const reason = outcome === "ok" ? "" : rejectionReason(response, body);
@@ -612,6 +644,12 @@ function missingConfig() {
 function credentialConfigurationErrors() {
   const errors = [];
   if (!allowedTempoNetworks.length || allowedTempoNetworks.some(x => !["testnet", "mainnet"].includes(x))) errors.push("allowed Tempo networks must contain only testnet or mainnet");
+  if (!["disabled", "verify"].includes(tempoSettlementMode)) {
+    errors.push(`AGENTCART_TEMPO_SETTLEMENT_MODE must be disabled or verify, got ${tempoSettlementMode || "empty"}.`);
+  }
+  if (!["disabled", "live"].includes(tempoRefundMode)) {
+    errors.push(`AGENTCART_TEMPO_REFUND_MODE must be disabled or live, got ${tempoRefundMode || "empty"}.`);
+  }
   if (reconciliationEnabled && (replayStoreDriver !== "sqlite" || !replayStorePath)) errors.push("refund reconciliation requires SQLite");
   if (unsupportedVerifierRails.length > 0) {
     errors.push(
@@ -862,7 +900,10 @@ function replayStoreWriteProbe() {
     if (fs.existsSync(replayStorePath)) {
       fs.accessSync(replayStorePath, fs.constants.R_OK | fs.constants.W_OK);
     }
-    const probePath = path.join(directory, `.agentcart-replay-probe-${process.pid}-${Date.now()}`);
+    const probePath = path.join(
+      directory,
+      `.agentcart-replay-probe-${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`,
+    );
     fs.writeFileSync(probePath, "ok\n", { mode: 0o600 });
     fs.unlinkSync(probePath);
     return { ok: true, durable: true };
@@ -883,7 +924,10 @@ function replayJournalWriteProbe() {
     if (fs.existsSync(replayJournalPath)) {
       fs.accessSync(replayJournalPath, fs.constants.R_OK | fs.constants.W_OK);
     }
-    const probePath = path.join(directory, `.agentcart-replay-journal-probe-${process.pid}-${Date.now()}`);
+    const probePath = path.join(
+      directory,
+      `.agentcart-replay-journal-probe-${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`,
+    );
     fs.writeFileSync(probePath, "ok\n", { mode: 0o600 });
     fs.unlinkSync(probePath);
     return { ok: true, configured: true };
@@ -898,9 +942,21 @@ function replayJournalWriteProbe() {
 
 function replayJournalEntryCount() {
   if (!replayJournalPath || !fs.existsSync(replayJournalPath)) return 0;
+  const stat = fs.statSync(replayJournalPath);
+  if (
+    replayJournalCountCache.path === replayJournalPath &&
+    replayJournalCountCache.mtimeMs === stat.mtimeMs &&
+    replayJournalCountCache.size === stat.size
+  ) {
+    return replayJournalCountCache.count;
+  }
   const raw = fs.readFileSync(replayJournalPath, "utf8");
-  if (!raw.trim()) return 0;
-  return raw.split("\n").filter((line) => line.trim()).length;
+  const count = raw.trim() ? raw.split("\n").filter((line) => line.trim()).length : 0;
+  replayJournalCountCache.path = replayJournalPath;
+  replayJournalCountCache.mtimeMs = stat.mtimeMs;
+  replayJournalCountCache.size = stat.size;
+  replayJournalCountCache.count = count;
+  return count;
 }
 
 function replayJournalDiagnostics() {
@@ -1083,7 +1139,7 @@ function replayStoreDiagnostics() {
 }
 
 async function claimReplayReference(bucket, reference, metadata = {}) {
-  const key = String(reference || "").trim();
+  const key = canonicalReplayReference(reference);
   if (!key) {
     return { ok: false, response: jsonResponse({ ok: false, error: "replay reference is required." }, 400) };
   }
@@ -1571,7 +1627,13 @@ async function verifyTempoSettlementTransfer({
 }) {
   const resolvedNetwork = tempoNetworkName(network || "testnet") || "testnet";
   const defaults = tempoSettlementDefaults(resolvedNetwork);
-  if (tempoSettlementMode !== "verify") {
+  if (tempoSettlementMode === "disabled") {
+    if (resolvedNetwork === "mainnet") {
+      throw Object.assign(new Error("Tempo mainnet payments require on-chain settlement verification (AGENTCART_TEMPO_SETTLEMENT_MODE=verify)."), {
+        status: 400,
+        code: "tempo_mainnet_requires_verify_mode",
+      });
+    }
     return {
       verified: false,
       mode: "disabled",
@@ -1579,6 +1641,12 @@ async function verifyTempoSettlementTransfer({
       network: resolvedNetwork,
       tokenAddress: normalizeEvmAddress(tempoSettlementTokenAddress || defaults.tokenAddress),
     };
+  }
+  if (tempoSettlementMode !== "verify") {
+    throw Object.assign(new Error(`Invalid AGENTCART_TEMPO_SETTLEMENT_MODE: ${tempoSettlementMode}`), {
+      status: 503,
+      code: "tempo_settlement_mode_invalid",
+    });
   }
 
   const config = requireTempoSettlementVerifyConfig(resolvedNetwork, proofTokenAddress);
@@ -1609,12 +1677,34 @@ async function verifyTempoSettlementTransfer({
   }
 
   const expectedAmount = parseUnits(centsToDecimal(amountCents), config.decimals);
-  const publicClient = createPublicClient({ chain: config.chain, transport: viemHttp(config.rpcUrl) });
+  const publicClient = createPublicClient({
+    chain: config.chain,
+    transport: viemHttp(config.rpcUrl, { timeout: 10000, retryCount: 1 }),
+  });
+  let rpcChainId;
+  try {
+    rpcChainId = await publicClient.getChainId();
+  } catch (error) {
+    throw Object.assign(new Error("Tempo settlement RPC chain check failed."), {
+      status: 502,
+      code: error?.name || "tempo_settlement_rpc_unavailable",
+      providerMessage: error?.shortMessage || error?.message || null,
+      retryable: true,
+    });
+  }
+  if (rpcChainId !== config.chain.id) {
+    throw Object.assign(new Error(`Tempo settlement RPC chain mismatch: expected ${config.chain.id}, got ${rpcChainId}.`), {
+      status: 502,
+      code: "tempo_settlement_chain_mismatch",
+      retryable: false,
+    });
+  }
   let receipt;
   try {
     receipt = await publicClient.waitForTransactionReceipt({
       confirmations: config.confirmations,
       hash,
+      timeout: 30_000,
     });
   } catch (error) {
     throw Object.assign(new Error("Tempo settlement transaction lookup failed."), {
@@ -1958,7 +2048,9 @@ async function verifyTempoFxPayment(receipt, expected) {
   } catch (error) {
     return tempoSettlementErrorResponse(error);
   }
-  const replayClaim = await claimReplayReference("payments", transactionReference, {
+  const canonicalTransactionReference =
+    settlement.transactionHash || normalizeTransactionHash(transactionReference) || transactionReference;
+  const replayClaim = await claimReplayReference("payments", canonicalTransactionReference, {
     provider: "tempo_mpp",
     rail: "tempo-mpp",
     amount_cents: expected.amountCents,
@@ -1989,9 +2081,9 @@ async function verifyTempoFxPayment(receipt, expected) {
     payer_source: payer.payerSource || undefined,
     asset: settlement.asset,
     token_address: settlement.tokenAddress || undefined,
-    transaction_reference: transactionReference,
+    transaction_reference: canonicalTransactionReference,
     settlement_reference: settlement.transactionHash || undefined,
-    replay_reference: transactionReference,
+    replay_reference: canonicalTransactionReference,
     replay_request_hash: replayClaim.requestHash,
     real_settlement_verified: settlement.verified === true,
     settlement_verification:
@@ -2026,13 +2118,13 @@ function refundExpectedFromPayload(payload, refund, expected) {
   const verification =
     order.payment_verification && typeof order.payment_verification === "object" ? order.payment_verification : {};
   const quoteHash = String(expected.quote_hash || payload.quote_hash || order.quote_hash || "");
-  const originalReference = String(
+  const originalReference = canonicalReplayReference(
     expected.original_transaction_reference ||
       payload.original_transaction_reference ||
       order.transaction_reference ||
       verification.transaction_reference ||
       "",
-  ).trim();
+  );
   const network = String(expected.tempo_network || verification.tempo_network || verification.network || "testnet").trim();
   const originalRecipient = normalizeEvmAddress(
     expected.tempo_recipient || verification.recipient || verification.tempo_recipient || "",
@@ -2227,14 +2319,14 @@ async function verifyRefund(payload) {
   const amountCents = Number(expected.amount_cents ?? refund.amount_cents);
   const currency = String(expected.currency || refund.currency || defaultCurrency).toUpperCase();
   const quoteHash = String(expected.quote_hash || payload.quote_hash || "");
-  const originalReference = String(
+  const originalReference = canonicalReplayReference(
     expected.original_transaction_reference ||
       payload.original_transaction_reference ||
       payload.order?.transaction_reference ||
       payload.order?.payment_verification?.transaction_reference ||
       "",
   );
-  const rail = normalizeRail(refund.rail || payload.rail || "stripe-card-mpp");
+  const rail = normalizeRail(refund.rail || expected.rail || payload.rail || "stripe-card-mpp");
   if (rail === "x402-compatible") return jsonResponse({ ok: false, error: "x402_refund_unsupported", real_refund_verified: false }, 400);
   const enabled = requireEnabledRail(rail);
   if (enabled) return enabled;
@@ -2337,10 +2429,15 @@ async function handler(request) {
         }
       }
     } else if (url.pathname === "/stripe-mpp/challenge" || url.pathname === "/stripe-mpp/paid") {
-      payload = await parseJsonRequest(request);
-      response = url.pathname === "/stripe-mpp/challenge"
-        ? await challenge(payload)
-        : await paid(request, payload);
+      const unauthorized = requireVerifierToken(request);
+      if (unauthorized) {
+        response = unauthorized;
+      } else {
+        payload = await parseJsonRequest(request);
+        response = url.pathname === "/stripe-mpp/challenge"
+          ? await challenge(payload)
+          : await paid(request, payload);
+      }
     } else {
       response = jsonResponse({ ok: false, error: "not found" }, 404);
     }
@@ -2369,13 +2466,34 @@ async function sendResponse(response, nodeResponse) {
 
 const server = http.createServer(async (request, response) => {
   try {
+    let bodyTooLarge = false;
     const body = await new Promise((resolve, reject) => {
       const chunks = [];
-      request.on("data", (chunk) => chunks.push(chunk));
-      request.on("end", () => resolve(Buffer.concat(chunks)));
+      let totalBytes = 0;
+      request.on("data", (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_VERIFIER_REQUEST_BYTES) {
+          bodyTooLarge = true;
+          request.resume();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      request.on("end", () => resolve(bodyTooLarge ? Buffer.alloc(0) : Buffer.concat(chunks)));
       request.on("error", reject);
     });
-    const url = `http://${request.headers.host}${request.url}`;
+    if (bodyTooLarge) {
+      await sendResponse(jsonResponse({ ok: false, error: "Request body exceeds verifier size limit." }, 413), response);
+      return;
+    }
+    const rawHost = String(request.headers.host || `${host}:${port}`);
+    let url;
+    try {
+      url = new URL(request.url || "/", `http://${rawHost}`).toString();
+    } catch {
+      await sendResponse(jsonResponse({ ok: false, error: "Invalid Host or request URL." }, 400), response);
+      return;
+    }
     const headers = new Headers();
     for (const [name, value] of Object.entries(request.headers)) {
       if (Array.isArray(value)) {

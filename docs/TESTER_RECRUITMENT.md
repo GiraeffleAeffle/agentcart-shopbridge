@@ -40,6 +40,6 @@ issues we find. I'd especially like feedback on the setup instructions and
 compatibility with your existing plugins.
 
 Would you be willing to try it, or introduce me to one developer who might?
-Repository: https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge
+Repository: https://github.com/GiraeffleAeffle/agentcart-shopbridge
 
 Thanks! Max

@@ -368,6 +368,79 @@ class StripeMppVerifierProcessTests(unittest.TestCase):
         self.assertEqual(body["provider_error_class"], "tempo_settlement_reference_invalid")
         self.assertIn("transaction reference must be an EVM transaction hash", body["error"])
 
+    def test_tempo_replay_is_case_insensitive_and_invalid_mode_fails_readiness(self) -> None:
+        self.restart_process(
+            {"AGENTCART_TEMPO_SETTLEMENT_MODE": "enabled"},
+            require_ready=False,
+        )
+        health = self.wait_for_health_response()
+        self.assertFalse(health["ok"])
+        self.assertTrue(any("AGENTCART_TEMPO_SETTLEMENT_MODE" in e for e in health["configuration_errors"]))
+
+        self.restart_process({
+            "AGENTCART_VERIFIER_REPLAY_STORE_DRIVER": "sqlite",
+            "AGENTCART_VERIFIER_REPLAY_STORE_PATH": str(pathlib.Path(self.temp_dir.name) / "case-replay.sqlite"),
+        })
+        tx_lower = "0x" + ("ab" * 32)
+        tx_mixed = "0x" + ("Ab" * 32)
+        base_payload = {
+            "operation": "payment",
+            "quote_hash": "a" * 64,
+            "payment_contract_hash": "b" * 64,
+            "payment_receipt": {
+                "method": "tempo-mpp",
+                "rail": "tempo-mpp",
+                "amount_cents": 1490,
+                "currency": "USD",
+                "quote_hash": "a" * 64,
+                "payment_contract_hash": "b" * 64,
+                "external_value_proof": {
+                    "provider": "tempo_mpp",
+                    "state": "succeeded",
+                    "amount": "14.90",
+                    "network": "testnet",
+                    "recipient": "0x1111111111111111111111111111111111111111",
+                    "payer_address": "0x2222222222222222222222222222222222222222",
+                    "transaction_reference": tx_lower,
+                },
+            },
+            "expected": {
+                "quote_hash": "a" * 64,
+                "amount_cents": 1490,
+                "currency": "USD",
+                "merchant_id": "agentcart-usd-staging-shop",
+                "rail": "tempo-mpp",
+                "payment_contract_hash": "b" * 64,
+                "tempo_network": "testnet",
+                "tempo_recipient": "0x1111111111111111111111111111111111111111",
+            },
+        }
+        status, body = self.post_verify(base_payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["transaction_reference"], tx_lower)
+
+        replay_payload = json.loads(json.dumps(base_payload))
+        replay_payload["quote_hash"] = "c" * 64
+        replay_payload["payment_receipt"]["quote_hash"] = "c" * 64
+        replay_payload["expected"]["quote_hash"] = "c" * 64
+        replay_payload["payment_receipt"]["external_value_proof"]["transaction_reference"] = tx_mixed
+        status, body = self.post_verify(replay_payload)
+        self.assertEqual(status, 409, body)
+
+        # Unauthenticated /stripe-mpp/challenge must also be rejected with 401.
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/stripe-mpp/challenge",
+            data=b"{}",
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(req, timeout=5)
+        try:
+            self.assertEqual(raised.exception.code, 401)
+        finally:
+            raised.exception.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     uint16 public constant MAX_VALIDATORS = 16;
     uint64 public constant BOND_EXIT_DELAY = 30 days;
     uint64 public constant VOTE_LIFETIME = 7 days;
+    uint64 public constant QUARANTINE_DURATION = 3 days;
     IRegistryBondToken public immutable bondToken;
     uint256 public immutable minimumBond;
     mapping(address => uint64) public validatorEpoch;
@@ -32,6 +33,10 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     mapping(bytes32 => bool) private _decisionsUsed;
     mapping(bytes32 => bytes32) private _approvedAdmission;
     mapping(bytes32 => bytes32) private _recordAdmission;
+    mapping(bytes32 => uint64) private _suspensionNonce;
+    mapping(bytes32 => bool) private _sanctionApproved;
+    mapping(bytes32 => uint64) public quarantineUntil;
+    mapping(address => uint256) public claimablePayouts;
     mapping(bytes32 => bytes32) public entityId;
     mapping(bytes32 => bool) public blockedEntities;
     mapping(bytes32 => uint256) public bondBalance;
@@ -41,6 +46,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     struct Admission {
         bytes32 entity;
         uint64 expiresAt;
+        uint16 threshold;
     }
 
     struct Sanction {
@@ -74,6 +80,9 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     event BondSlashed(
         bytes32 indexed recordId, bytes32 indexed entity, uint256 amount, address beneficiary, bytes32 reason
     );
+    event MerchantQuarantined(bytes32 indexed recordId, bytes32 indexed reasonHash, uint64 until);
+    event PayoutCredited(bytes32 indexed recordId, address indexed beneficiary, uint256 amount);
+    event PayoutClaimed(address indexed beneficiary, address indexed recipient, uint256 amount);
 
     modifier nonReentrant() {
         if (_entered) revert ReentrantCall();
@@ -95,8 +104,8 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
                 || expiresAt <= block.timestamp || expiresAt > block.timestamp + 90 days || blockedEntities[entity]
         ) revert InvalidAdmission();
         bytes32 binding = keccak256(abi.encode(domainHash, controller, recordHash));
-        approval = keccak256(abi.encode("admission", binding, entity, expiresAt, evidenceHash));
-        _admissions[approval] = Admission(entity, expiresAt);
+        approval = keccak256(abi.encode(bytes32("admission"), binding, entity, expiresAt, evidenceHash));
+        _admissions[approval] = Admission(entity, expiresAt, attestationThreshold);
         if (_vote(approval)) _approvedAdmission[binding] = approval;
         emit AdmissionVote(approval, entity, msg.sender, evidenceHash);
     }
@@ -161,13 +170,18 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         returns (bool)
     {
         return _records[recordId].status == Status.Active && entity != 0 && !blockedEntities[entity]
-            && expiresAt > block.timestamp && bond >= minimumBond;
+            && expiresAt > block.timestamp && bond >= minimumBond && block.timestamp >= quarantineUntil[recordId];
+    }
+
+    function _tokenCall(bytes memory payload) private returns (bool) {
+        (bool ok, bytes memory data) = address(bondToken).call(payload);
+        return ok && (data.length == 0 || (data.length == 32 && abi.decode(data, (bool))));
     }
 
     function _collectBond(bytes32 recordId, address payer) private {
         uint256 beforeBalance = bondToken.balanceOf(address(this));
         if (
-            !bondToken.transferFrom(payer, address(this), minimumBond)
+            !_tokenCall(abi.encodeCall(IRegistryBondToken.transferFrom, (payer, address(this), minimumBond)))
                 || bondToken.balanceOf(address(this)) != beforeBalance + minimumBond
         ) revert BondUnavailable();
         bondBalance[recordId] += minimumBond;
@@ -184,8 +198,31 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         uint256 amount = bondBalance[recordId];
         if (amount == 0) revert BondUnavailable();
         bondBalance[recordId] = 0;
-        if (!bondToken.transfer(msg.sender, amount)) revert BondUnavailable();
+        if (!_tokenCall(abi.encodeCall(IRegistryBondToken.transfer, (msg.sender, amount)))) revert BondUnavailable();
         emit BondWithdrawn(recordId, amount);
+    }
+
+    /// @notice Pull-claim fallback for slashed payouts whose direct token transfer failed.
+    function claimPayout(address recipient) external nonReentrant {
+        if (recipient == address(0)) revert ZeroAddress();
+        uint256 amount = claimablePayouts[msg.sender];
+        if (amount == 0) revert BondUnavailable();
+        claimablePayouts[msg.sender] = 0;
+        if (!_tokenCall(abi.encodeCall(IRegistryBondToken.transfer, (recipient, amount)))) revert BondUnavailable();
+        emit PayoutClaimed(msg.sender, recipient, amount);
+    }
+
+    /// @notice Auto-expiring emergency quarantine pauses discovery immediately without touching collateral.
+    function quarantine(bytes32 recordId, bytes32 reasonHash) external onlyValidator whenWritesOpen {
+        _requireStatus(_existingRecord(recordId), Status.Active);
+        _requireNonZero(reasonHash);
+        uint64 currentUntil = quarantineUntil[recordId];
+        if (currentUntil > block.timestamp) revert InvalidSanction();
+        if (_vote(keccak256(abi.encode(bytes32("quarantine"), recordId, currentUntil, reasonHash)))) {
+            uint64 until = _now64() + QUARANTINE_DURATION;
+            quarantineUntil[recordId] = until;
+            emit MerchantQuarantined(recordId, reasonHash, until);
+        }
     }
 
     /// @notice Validators adjudicate documented misconduct, never price competition.
@@ -206,12 +243,13 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         ) revert InvalidSanction();
         Sanction memory existing = sanctions[recordId];
         if (existing.readyAt != 0 && block.timestamp <= existing.readyAt + VOTE_LIFETIME) revert InvalidSanction();
-        bytes32 action =
-            keccak256(abi.encode("slash", recordId, amount, beneficiary, reason, keccak256(bytes(evidenceURI))));
+        bytes32 action = keccak256(
+            abi.encode(bytes32("slash"), recordId, amount, beneficiary, reason, keccak256(bytes(evidenceURI)))
+        );
         if (_vote(action)) {
             uint64 readyAt = _now64() + GOVERNANCE_DELAY_SECONDS;
             sanctions[recordId] = Sanction(action, reason, beneficiary, amount, readyAt, false);
-            closedCases[keccak256(abi.encode(recordId, reason))] = true;
+            _sanctionApproved[action] = true;
             emit SanctionScheduled(recordId, reason, amount, beneficiary, readyAt, evidenceURI);
         }
     }
@@ -221,8 +259,9 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         if (sanction.readyAt == 0 || sanction.appealed || block.timestamp >= sanction.readyAt || evidenceHash == 0) {
             revert InvalidSanction();
         }
+        delete _sanctionApproved[sanction.action];
         sanction.appealed = true;
-        sanction.action = keccak256(abi.encode("appeal", sanction.action, evidenceHash));
+        sanction.action = keccak256(abi.encode(bytes32("appeal"), sanction.action, evidenceHash));
         // A fresh quorum must review the appeal. Silence expires the sanction.
         sanction.readyAt = _now64() + VOTE_LIFETIME;
         emit SanctionAppealed(recordId, evidenceHash, sanction.readyAt);
@@ -231,27 +270,35 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     function reviewAppeal(bytes32 recordId) external onlyValidator whenWritesOpen {
         Sanction memory sanction = sanctions[recordId];
         if (!sanction.appealed || block.timestamp > sanction.readyAt + VOTE_LIFETIME) revert InvalidSanction();
-        _vote(sanction.action);
+        if (_vote(sanction.action)) _sanctionApproved[sanction.action] = true;
     }
 
     function executeSlash(bytes32 recordId) external nonReentrant {
         Sanction memory sanction = sanctions[recordId];
         if (
             sanction.readyAt == 0 || block.timestamp < sanction.readyAt
-                || block.timestamp > sanction.readyAt + VOTE_LIFETIME || !_hasQuorum(sanction.action)
+                || block.timestamp > sanction.readyAt + VOTE_LIFETIME
+                || !(_sanctionApproved[sanction.action] || _hasQuorum(sanction.action))
                 || sanction.amount > bondBalance[recordId]
         ) revert InvalidSanction();
+        delete _sanctionApproved[sanction.action];
         delete sanctions[recordId];
+        closedCases[keccak256(abi.encode(recordId, sanction.reason))] = true;
         bondBalance[recordId] -= sanction.amount;
         blockedEntities[entityId[recordId]] = true;
         if (_records[recordId].status != Status.Revoked) _revoke(recordId, sanction.reason);
-        if (!bondToken.transfer(sanction.beneficiary, sanction.amount)) revert BondUnavailable();
+        if (!_tokenCall(abi.encodeCall(IRegistryBondToken.transfer, (sanction.beneficiary, sanction.amount)))) {
+            claimablePayouts[sanction.beneficiary] += sanction.amount;
+            emit PayoutCredited(recordId, sanction.beneficiary, sanction.amount);
+        }
         emit BondSlashed(recordId, entityId[recordId], sanction.amount, sanction.beneficiary, sanction.reason);
     }
 
     function restoreEntity(bytes32 entity, bytes32 reason) external onlyValidator whenWritesOpen {
         if (!blockedEntities[entity] || reason == 0) revert InvalidAdmission();
-        if (_delayedVote(keccak256(abi.encode("restoreEntity", entity, reason)))) blockedEntities[entity] = false;
+        if (_delayedVote(keccak256(abi.encode(bytes32("restoreEntity"), entity, reason)))) {
+            blockedEntities[entity] = false;
+        }
     }
 
     function _vote(bytes32 action) private returns (bool) {
@@ -266,7 +313,8 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
     }
 
     function _hasAdmissionQuorum(bytes32 action) private view returns (bool) {
-        return _voteCount(action, false) >= attestationThreshold;
+        uint16 required = _admissions[action].threshold;
+        return required >= 2 && _voteCount(action, false) >= required;
     }
 
     function _voteCount(bytes32 action, bool expiring) private view returns (uint16 count) {
@@ -418,11 +466,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         _requireStatus(stored, Status.Active);
         _bindAdmission(recordId, stored.domainHash, msg.sender, recordHash);
         stored.recordHash = recordHash;
-        stored.updatedAt = _now64();
-        stored.attestedAt = 0;
-        stored.attestationExpiresAt = 0;
-        stored.attestationGeneration += 1;
-        stored.attestationCount = 0;
+        _clearAttestations(stored);
         _recordURIs[recordId] = uri;
         _addIndexedRecord(recordId);
 
@@ -443,11 +487,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         _bindAdmission(recordId, stored.domainHash, newController, newRecordHash);
         stored.controller = newController;
         stored.recordHash = newRecordHash;
-        stored.updatedAt = _now64();
-        stored.attestedAt = 0;
-        stored.attestationExpiresAt = 0;
-        stored.attestationGeneration += 1;
-        stored.attestationCount = 0;
+        _clearAttestations(stored);
         _recordURIs[recordId] = uri;
         _addIndexedRecord(recordId);
 
@@ -529,7 +569,9 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
             revert RecordHashMismatch(pending.recordHash, recordHash);
         }
 
-        if (!_vote(keccak256(abi.encode("supersession", pendingRecordId, recordHash, pending.requestedAt)))) return 0;
+        if (!_vote(keccak256(abi.encode(bytes32("supersession"), pendingRecordId, recordHash, pending.requestedAt)))) {
+            return 0;
+        }
         uint64 approvedAt = _now64();
         availableAt = approvedAt + SUPERSESSION_DELAY_SECONDS;
         pending.approvedBy = msg.sender;
@@ -583,7 +625,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         }
 
         if (!_hasQuorum(
-                keccak256(abi.encode("supersession", pendingRecordId, pending.recordHash, pending.requestedAt))
+                keccak256(abi.encode(bytes32("supersession"), pendingRecordId, pending.recordHash, pending.requestedAt))
             )) revert InvalidAdmission();
         _bindAdmission(pendingRecordId, pending.domainHash, pending.controller, pending.recordHash);
         _collectBond(pendingRecordId, pending.controller);
@@ -655,16 +697,13 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
 
         Record storage stored = _existingRecord(recordId);
         _requireStatus(stored, Status.Active);
-        if (!_delayedVote(keccak256(abi.encode("suspend", recordId, stored.attestationGeneration, reasonHash)))) {
+        if (!_delayedVote(keccak256(abi.encode(bytes32("suspend"), recordId, _suspensionNonce[recordId], reasonHash)))) {
             return;
         }
+        _suspensionNonce[recordId] += 1;
         stored.status = Status.Suspended;
         _removeIndexedRecord(recordId);
-        stored.updatedAt = _now64();
-        stored.attestedAt = 0;
-        stored.attestationExpiresAt = 0;
-        stored.attestationGeneration += 1;
-        stored.attestationCount = 0;
+        _clearAttestations(stored);
 
         emit MerchantSuspended(recordId, reasonHash);
     }
@@ -674,7 +713,8 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
 
         Record storage stored = _existingRecord(recordId);
         _requireStatus(stored, Status.Suspended);
-        if (!_delayedVote(keccak256(abi.encode("unsuspend", recordId, stored.attestationGeneration)))) return;
+        if (!_delayedVote(keccak256(abi.encode(bytes32("unsuspend"), recordId, _suspensionNonce[recordId])))) return;
+        _suspensionNonce[recordId] += 1;
         stored.attestationGeneration += 1;
         stored.status = Status.Active;
         if (hasRecordEligibility(recordId)) _addIndexedRecord(recordId);
@@ -864,8 +904,12 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         if (!validators[msg.sender]) revert NotValidator();
     }
 
-    function _requireOwnerOrValidator() private view {
-        _onlyValidator();
+    function _clearAttestations(Record storage stored) private {
+        stored.updatedAt = _now64();
+        stored.attestedAt = 0;
+        stored.attestationExpiresAt = 0;
+        stored.attestationGeneration += 1;
+        stored.attestationCount = 0;
     }
 
     function _whenWritesOpen() private view {
@@ -906,11 +950,7 @@ contract AgentCartMerchantRegistryV2 is IAgentCartMerchantRegistryV2 {
         delete recordIdForDomain[stored.domainHash];
         stored.status = Status.Revoked;
         _removeIndexedRecord(recordId);
-        stored.updatedAt = _now64();
-        stored.attestedAt = 0;
-        stored.attestationExpiresAt = 0;
-        stored.attestationGeneration += 1;
-        stored.attestationCount = 0;
+        _clearAttestations(stored);
 
         emit MerchantRevoked(recordId, reasonHash);
     }

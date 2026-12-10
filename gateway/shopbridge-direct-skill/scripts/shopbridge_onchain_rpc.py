@@ -39,7 +39,17 @@ MAX_LOG_CHUNK_SIZE = 100_000
 DEFAULT_MAX_FINALITY_AGE_SECONDS_BY_CHAIN = {
     1: 1800,
     100: 600,
+    8453: 600,
     42431: 600,
+    84532: 600,
+}
+V3_RAIL_FLAGS = {
+    "stripe-mpp": 1 << 0,
+    "x402-base": 1 << 1,
+    "tempo-mpp": 1 << 2,
+    "ucp": 1 << 3,
+    "acp": 1 << 4,
+    "escrow": 1 << 5,
 }
 DEFAULT_UNKNOWN_CHAIN_MAX_FINALITY_AGE_SECONDS = 1800
 MAX_FINALITY_FUTURE_SKEW_SECONDS = 300
@@ -139,6 +149,8 @@ class RegistryDeployment:
     registry_version: int = 1
     runtime_code_hash: str = ""
     admission_witness_rpc_url: str = ""
+    discovery_region: str = ""
+    required_rail_mask: int = 0
 
 
 @dataclass(frozen=True)
@@ -829,8 +841,14 @@ def _read_checkpoint(client: JsonRpcClient, deployment: RegistryDeployment,
                      finalized_number: int, rpc_profile: str,
                      observed_code_hashes: dict[str, str]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     diagnostics: dict[str, Any] = {"status": "miss", "scanned_ranges": []}
-    if os.environ.get("SHOPBRIDGE_ONCHAIN_CACHE_DISABLED") == "1" or rpc_profile == RPC_PROFILE_MYOTIS or deployment.registry_version == 2:
-        reason = "v2_full_two_rpc_scan" if deployment.registry_version == 2 else "myotis_full_verified_index_scan" if rpc_profile == RPC_PROFILE_MYOTIS else "environment"
+    if os.environ.get("SHOPBRIDGE_ONCHAIN_CACHE_DISABLED") == "1" or rpc_profile == RPC_PROFILE_MYOTIS or deployment.registry_version in {2, 3}:
+        reason = (
+            f"v{deployment.registry_version}_full_two_rpc_scan"
+            if deployment.registry_version in {2, 3}
+            else "myotis_full_verified_index_scan"
+            if rpc_profile == RPC_PROFILE_MYOTIS
+            else "environment"
+        )
         diagnostics.update(status="disabled", reason=reason)
         return None, diagnostics
     if not _CACHE_PLATFORM_SUPPORTED:
@@ -932,7 +950,7 @@ def _read_checkpoint(client: JsonRpcClient, deployment: RegistryDeployment,
 
 def _write_checkpoint(deployment: RegistryDeployment, payload: dict[str, Any],
                       diagnostics: dict[str, Any]) -> None:
-    if diagnostics["status"] == "disabled" or deployment.registry_version == 2:
+    if diagnostics["status"] == "disabled" or deployment.registry_version in {2, 3}:
         return
     if not _CACHE_PLATFORM_SUPPORTED:
         diagnostics.update(status="disabled", reason="cache_unsupported_platform")
@@ -1634,6 +1652,66 @@ def _decode_record_call(value: Any) -> dict[str, Any]:
     }
 
 
+def v3_bucket_hash(category_hash: str, region_code: str = "") -> str:
+    normalized = _fixed_hash(category_hash, field="category_hash")
+    region = str(region_code or "").strip().upper()
+    if not region:
+        return normalized
+    region_hash = keccak256(region.encode("utf-8"))
+    return "0x" + keccak256(bytes.fromhex(normalized[2:]) + region_hash).hex()
+
+
+def _decode_v3_record_call(result: Any) -> dict[str, Any]:
+    raw = _hex_bytes(result, field="v3_record")
+    if len(raw) != 320:
+        raise OnchainRpcError("contract_record_call_result_invalid")
+    status = int.from_bytes(raw[288:320], "big")
+    if status not in {0, 1, 2, 3}:
+        raise OnchainRpcError("contract_record_call_result_invalid")
+    return {
+        "entity_id": "0x" + raw[0:32].hex(),
+        "controller": "0x" + raw[44:64].hex(),
+        "domain_hash": "0x" + raw[64:96].hex(),
+        "record_hash": "0x" + raw[96:128].hex(),
+        "rail_mask": int.from_bytes(raw[128:160], "big"),
+        "updated_at": int.from_bytes(raw[160:192], "big"),
+        "admission_expires_at": int.from_bytes(raw[192:224], "big"),
+        "generation": int.from_bytes(raw[224:256], "big"),
+        "admitted_threshold": int.from_bytes(raw[256:288], "big"),
+        "status": status,
+    }
+
+
+def _decode_v3_entity_call(result: Any) -> dict[str, Any]:
+    raw = _hex_bytes(result, field="v3_entity")
+    if len(raw) != 192:
+        raise OnchainRpcError("registry_admission_invalid")
+    banned_int = int.from_bytes(raw[96:128], "big")
+    if banned_int not in {0, 1}:
+        raise OnchainRpcError("registry_admission_invalid")
+    return {
+        "primary_admin": "0x" + raw[12:32].hex(),
+        "created_at": int.from_bytes(raw[32:64], "big"),
+        "quarantined_until": int.from_bytes(raw[64:96], "big"),
+        "banned": banned_int == 1,
+        "active_record_count": int.from_bytes(raw[128:160], "big"),
+        "erc8004_agent_id": int.from_bytes(raw[160:192], "big"),
+    }
+
+
+def _decode_v3_bucket_state_call(result: Any) -> dict[str, Any]:
+    raw = _hex_bytes(result, field="v3_bucket_state")
+    if len(raw) != 160:
+        raise OnchainRpcError("discovery_facet_state_call_result_invalid")
+    return {
+        "record_hash": "0x" + raw[0:32].hex(),
+        "category_set_hash": "0x" + raw[32:64].hex(),
+        "generation": int.from_bytes(raw[64:96], "big"),
+        "rail_mask": int.from_bytes(raw[96:128], "big"),
+        "category_count": int.from_bytes(raw[128:160], "big"),
+    }
+
+
 def _verify_contract_storage(
     client: JsonRpcClient,
     *,
@@ -1644,6 +1722,7 @@ def _verify_contract_storage(
     scope: str,
     rpc_profile: str,
     lifecycle: dict[str, dict[str, Any]],
+    registry_version: int = 1,
 ) -> dict[str, Any]:
     checked = 0
     for record_id, state in sorted(lifecycle.items()):
@@ -1652,7 +1731,11 @@ def _verify_contract_storage(
         expected_hash = str(state["record_hash"]).lower()
         expected_domain_hash = str(state["domain_hash"]).lower()
         call = {"to": registry_address, "data": _encode_call(RECORD_SELECTOR, record_id)}
-        stored = _decode_record_call(client.call("eth_call", [call, block_selector]))
+        stored = (
+            _decode_v3_record_call(client.call("eth_call", [call, block_selector]))
+            if registry_version == 3
+            else _decode_record_call(client.call("eth_call", [call, block_selector]))
+        )
         if stored["controller"].lower() != expected_controller:
             raise OnchainRpcError("contract_record_controller_mismatch", record_id)
         if stored["record_hash"].lower() != expected_hash:
@@ -1662,19 +1745,27 @@ def _verify_contract_storage(
         if stored["status"] != expected_status:
             raise OnchainRpcError("contract_record_status_mismatch", record_id)
 
-        revoked_call = {"to": registry_address, "data": _encode_call(REVOKED_RECORD_HASHES_SELECTOR, expected_hash)}
-        revoked_data = _hex_bytes(client.call("eth_call", [revoked_call, block_selector]), field="revoked_call")
-        if len(revoked_data) != 32:
-            raise OnchainRpcError("revoked_call_result_invalid")
-        revoked = int.from_bytes(revoked_data, "big") == 1
-        if revoked != (expected_status == 2):
-            raise OnchainRpcError("contract_record_revocation_mismatch", record_id)
+        if registry_version == 3:
+            if expected_status == 1:
+                active_domain_sel = "0x" + keccak256(b"activeRecordForDomain(bytes32)").hex()[:8]
+                domain_call = {"to": registry_address, "data": _encode_call(active_domain_sel, expected_domain_hash)}
+                mapped = _fixed_hash(client.call("eth_call", [domain_call, block_selector]), field="active_record_for_domain")
+                if mapped != record_id:
+                    raise OnchainRpcError("contract_domain_record_id_mismatch", record_id)
+        else:
+            revoked_call = {"to": registry_address, "data": _encode_call(REVOKED_RECORD_HASHES_SELECTOR, expected_hash)}
+            revoked_data = _hex_bytes(client.call("eth_call", [revoked_call, block_selector]), field="revoked_call")
+            if len(revoked_data) != 32:
+                raise OnchainRpcError("revoked_call_result_invalid")
+            revoked = int.from_bytes(revoked_data, "big") == 1
+            if revoked != (expected_status == 2):
+                raise OnchainRpcError("contract_record_revocation_mismatch", record_id)
 
-        if expected_status in {1, 3}:
-            domain_call = {"to": registry_address, "data": _encode_call(RECORD_ID_FOR_DOMAIN_SELECTOR, expected_domain_hash)}
-            mapped = _fixed_hash(client.call("eth_call", [domain_call, block_selector]), field="record_id_for_domain")
-            if mapped != record_id:
-                raise OnchainRpcError("contract_domain_record_id_mismatch", record_id)
+            if expected_status in {1, 3}:
+                domain_call = {"to": registry_address, "data": _encode_call(RECORD_ID_FOR_DOMAIN_SELECTOR, expected_domain_hash)}
+                mapped = _fixed_hash(client.call("eth_call", [domain_call, block_selector]), field="record_id_for_domain")
+                if mapped != record_id:
+                    raise OnchainRpcError("contract_domain_record_id_mismatch", record_id)
         checked += 1
     return {
         "status": "matched",
@@ -1807,16 +1898,24 @@ def _v2_storage_candidates(client: Any, *, deployment: RegistryDeployment, regis
                 ids.append(value)
         ids = ids[:reserve_limit]
     else:
-        categories = sorted(set().union(*category_groups)) if category_groups else []
-        category_budget = max(1, (reserve_limit + min(8, len(categories)) - 1) // min(8, len(categories))) if categories else 0
+        hint_budget = max(0, reserve_limit - max(1, reserve_limit // 3))
+        all_categories = sorted(set().union(*category_groups)) if category_groups else []
+        # Randomize category bucket order with buyer nonce so alphabetically later terms are never starved.
+        categories = sorted(
+            all_categories,
+            key=lambda cat: hashlib.sha256(f"{seed}\0category-order\0{cat}".encode("utf-8")).digest(),
+        )[:8]
+        category_budget = max(1, (hint_budget + len(categories) - 1) // len(categories)) if categories else 0
+        per_category_ids: list[list[str]] = []
         # Query text cannot amplify requests: at most eight routing buckets.
-        for category in categories[:8] if facets else []:
+        for category in categories if facets else []:
             category = _fixed_hash(category, field="category_hash")
             size = count("categoryRecordCount(bytes32)", category[2:], facets)
             indices = _sample_storage_indices(size, category_budget, seed + "\0category\0" + category)
             client.prefetch([("eth_call", [{"to": facets, "data": "0x" + keccak256(
                 b"categoryRecordAt(bytes32,uint256)").hex()[:8] + category[2:] + index.to_bytes(32, "big").hex()},
                 block_selector]) for index in indices])
+            bucket_ids: list[str] = []
             for index in indices:
                 raw = _hex_bytes(call("categoryRecordAt(bytes32,uint256)",
                     category[2:] + index.to_bytes(32, "big").hex(), facets), field="category_record")
@@ -1824,8 +1923,21 @@ def _v2_storage_candidates(client: Any, *, deployment: RegistryDeployment, regis
                     raise OnchainRpcError("registry_enumeration_result_invalid", "category_record")
                 record_id = "0x" + raw[:32].hex()
                 category_entries.setdefault(record_id, []).append((category, int.from_bytes(raw[32:], "big")))
-                if record_id not in ids:
-                    ids.append(record_id)
+                if record_id not in bucket_ids:
+                    bucket_ids.append(record_id)
+            if bucket_ids:
+                per_category_ids.append(bucket_ids)
+        # Round-robin interleave sampled categories before applying hint_budget.
+        for slot in range(category_budget):
+            for bucket_ids in per_category_ids:
+                if slot < len(bucket_ids):
+                    record_id = bucket_ids[slot]
+                    if record_id not in ids:
+                        ids.append(record_id)
+                        if len(ids) >= hint_budget:
+                            break
+            if len(ids) >= hint_budget:
+                break
         neutral_indices = _sample_storage_indices(indexed_count, reserve_limit, seed + "\0active")
         client.prefetch([("eth_call", [{"to": registry_address, "data": "0x" + keccak256(
             b"indexedRecordIdAt(uint256)").hex()[:8] + index.to_bytes(32, "big").hex()},
@@ -1833,7 +1945,6 @@ def _v2_storage_candidates(client: Any, *, deployment: RegistryDeployment, regis
         neutral = [_fixed_hash(call("indexedRecordIdAt(uint256)", index.to_bytes(32, "big").hex()),
                     field="indexed_record_id") for index in neutral_indices]
         # Preserve a neutral slot even when all category buckets are populated.
-        hint_budget = max(0, reserve_limit - max(1, reserve_limit // 3))
         ids = ids[:hint_budget] + [value for value in neutral if value not in ids[:hint_budget]]
         ids = ids[:reserve_limit]
     reads = []
@@ -1891,6 +2002,178 @@ def _v2_storage_candidates(client: Any, *, deployment: RegistryDeployment, regis
     return logs, hints, states, indexed_count
 
 
+def _v3_storage_candidates(
+    client: Any,
+    *,
+    deployment: RegistryDeployment,
+    registry_address: str,
+    block_selector: str,
+    finalized_number: int,
+    finalized_hash: str,
+    finalized_timestamp: int,
+    seed: str,
+    limit: int,
+    preferred_ids: set[str],
+    preferred_domains: set[str],
+    category_groups: list[set[str]],
+) -> tuple[list[dict[str, Any]], set[str], dict[str, Any], int, dict[str, dict[str, Any]]]:
+    def call(signature: str, arguments: str = "", address: str = registry_address) -> Any:
+        selector = "0x" + keccak256(signature.encode()).hex()[:8]
+        return client.call("eth_call", [{"to": address, "data": selector + arguments}, block_selector])
+
+    def count(signature: str, arguments: str = "", address: str = registry_address) -> int:
+        raw = _hex_bytes(call(signature, arguments, address), field=signature)
+        if len(raw) != 32:
+            raise OnchainRpcError("registry_enumeration_result_invalid", signature)
+        return int.from_bytes(raw, "big")
+
+    indexed_count = count("indexedRecordCount()")
+    reserve_limit = min(MAX_RECORD_CANDIDATES, limit * 3)
+    required_mask = int(deployment.required_rail_mask or 0)
+    ids: list[str] = []
+    bucket_entries: dict[str, list[tuple[str, int, int]]] = {}
+    index_contract = deployment.discovery_facets_address.lower()
+    region_code = str(deployment.discovery_region or "").strip().upper()
+
+    if preferred_ids or preferred_domains:
+        ids.extend(sorted({_fixed_hash(value, field="preferred_record_id") for value in preferred_ids}))
+        for domain in sorted(preferred_domains):
+            value = _fixed_hash(call("activeRecordForDomain(bytes32)", domain[2:]), field="active_record_for_domain")
+            if value != ZERO_ADDRESS_TOPIC and value not in ids:
+                ids.append(value)
+        ids = ids[:reserve_limit]
+    else:
+        hint_budget = max(0, reserve_limit - max(1, reserve_limit // 3))
+        bucket_groups = [
+            {v3_bucket_hash(cat, region_code) for cat in group}
+            for group in category_groups
+            if group
+        ]
+        all_buckets = sorted(set().union(*bucket_groups)) if bucket_groups else []
+        buckets = sorted(
+            all_buckets,
+            key=lambda b: hashlib.sha256(f"{seed}\0bucket-order\0{b}".encode("utf-8")).digest(),
+        )[:8]
+        bucket_budget = max(1, (hint_budget + len(buckets) - 1) // len(buckets)) if buckets else 0
+        per_bucket_ids: list[list[str]] = []
+        for bucket in buckets if index_contract else []:
+            size = count("bucketCount(bytes32)", bucket[2:], index_contract)
+            indices = _sample_storage_indices(size, bucket_budget, seed + "\0bucket\0" + bucket)
+            client.prefetch([
+                ("eth_call", [{"to": index_contract, "data": "0x" + keccak256(
+                    b"bucketEntryAt(bytes32,uint256)").hex()[:8] + bucket[2:] + index.to_bytes(32, "big").hex()},
+                    block_selector])
+                for index in indices
+            ])
+            selected_bucket_ids: list[str] = []
+            for index in indices:
+                raw = _hex_bytes(
+                    call("bucketEntryAt(bytes32,uint256)", bucket[2:] + index.to_bytes(32, "big").hex(), index_contract),
+                    field="bucket_entry",
+                )
+                if len(raw) != 96 or int.from_bytes(raw[32:64], "big") >= 2**64:
+                    raise OnchainRpcError("registry_enumeration_result_invalid", "bucket_entry")
+                record_id = "0x" + raw[:32].hex()
+                generation = int.from_bytes(raw[32:64], "big")
+                rail_mask = int.from_bytes(raw[64:96], "big")
+                if required_mask and (rail_mask & required_mask) != required_mask:
+                    continue
+                bucket_entries.setdefault(record_id, []).append((bucket, generation, rail_mask))
+                if record_id not in selected_bucket_ids:
+                    selected_bucket_ids.append(record_id)
+            if selected_bucket_ids:
+                per_bucket_ids.append(selected_bucket_ids)
+        for slot in range(bucket_budget):
+            for selected_bucket_ids in per_bucket_ids:
+                if slot < len(selected_bucket_ids):
+                    record_id = selected_bucket_ids[slot]
+                    if record_id not in ids:
+                        ids.append(record_id)
+                        if len(ids) >= hint_budget:
+                            break
+            if len(ids) >= hint_budget:
+                break
+        neutral_indices = _sample_storage_indices(indexed_count, reserve_limit, seed + "\0active")
+        client.prefetch([
+            ("eth_call", [{"to": registry_address, "data": "0x" + keccak256(
+                b"indexedRecordIdAt(uint256)").hex()[:8] + index.to_bytes(32, "big").hex()},
+                block_selector])
+            for index in neutral_indices
+        ])
+        neutral = [
+            _fixed_hash(call("indexedRecordIdAt(uint256)", index.to_bytes(32, "big").hex()), field="indexed_record_id")
+            for index in neutral_indices
+        ]
+        ids = ids[:hint_budget] + [value for value in neutral if value not in ids[:hint_budget]]
+        ids = ids[:reserve_limit]
+
+    reads = []
+    for record_id in ids:
+        for signature, target in [
+            ("record(bytes32)", registry_address),
+            ("recordURI(bytes32)", registry_address),
+            ("isEligible(bytes32)", registry_address),
+        ] + ([("bucketState(bytes32)", index_contract), ("isCurrent(bytes32)", index_contract)] if index_contract else []):
+            reads.append(("eth_call", [{"to": target, "data": "0x" + keccak256(signature.encode()).hex()[:8] + record_id[2:]}, block_selector]))
+    if reads:
+        client.prefetch(reads)
+
+    bucket_groups_check = [
+        {v3_bucket_hash(cat, region_code) for cat in group}
+        for group in category_groups
+        if group
+    ]
+    logs, hints, states, v3_records = [], set(), {}, {}
+    for record_id in ids:
+        stored = _decode_v3_record_call(call("record(bytes32)", record_id[2:]))
+        if stored["status"] != 1:
+            continue
+        if required_mask and (stored["rail_mask"] & required_mask) != required_mask:
+            continue
+        v3_records[record_id] = stored
+        if index_contract:
+            bstate = _decode_v3_bucket_state_call(call("bucketState(bytes32)", record_id[2:], index_contract))
+            current = count("isCurrent(bytes32)", record_id[2:], index_contract)
+            if current not in {0, 1}:
+                raise OnchainRpcError("discovery_facet_state_call_result_invalid")
+            if current and bstate["record_hash"] == stored["record_hash"] and bstate["generation"] == stored["generation"]:
+                entries = bucket_entries.get(record_id, [])
+                matched = {b for b, gen, _mask in entries if gen == bstate["generation"]}
+                if matched and all(matched & group for group in bucket_groups_check):
+                    hints.add(record_id)
+        raw_uri = _hex_bytes(call("recordURI(bytes32)", record_id[2:]), field="record_uri")
+        if len(raw_uri) < 64 or int.from_bytes(raw_uri[:32], "big") != 32:
+            raise OnchainRpcError("registry_record_uri_invalid")
+        length = int.from_bytes(raw_uri[32:64], "big")
+        if length > MAX_RECORD_URI_BYTES or len(raw_uri) != 64 + ((length + 31) // 32) * 32:
+            raise OnchainRpcError("registry_record_uri_invalid")
+        try:
+            raw_uri[64:64 + length].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise OnchainRpcError("registry_record_uri_invalid") from exc
+        logs.append({
+            "address": registry_address,
+            "blockNumber": hex(finalized_number),
+            "blockHash": finalized_hash,
+            "transactionHash": ZERO_ADDRESS_TOPIC,
+            "logIndex": hex(len(logs)),
+            "removed": False,
+            "topics": [
+                next(topic for topic, spec in EVENT_SPECS.items() if spec.name == "MerchantRegistered"),
+                record_id,
+                "0x" + "0" * 24 + stored["controller"][2:],
+                stored["domain_hash"],
+            ],
+            "data": "0x" + (
+                bytes.fromhex(stored["record_hash"][2:])
+                + (64).to_bytes(32, "big")
+                + length.to_bytes(32, "big")
+                + raw_uri[64:]
+            ).hex(),
+        })
+    return logs, hints, states, indexed_count, v3_records
+
+
 @safe_http.budgeted_discovery
 def collect_finalized_events(
     deployment: RegistryDeployment,
@@ -1931,7 +2214,7 @@ def collect_finalized_events(
             sleep=sleep,
             timeout_seconds=myotis_ready_timeout_seconds,
         )
-    elif deployment.registry_version == 2 and rpc_profile == RPC_PROFILE_STANDARD:
+    elif deployment.registry_version in {2, 3} and rpc_profile == RPC_PROFILE_STANDARD:
         witness_client, finalized, admission_verification = _v2_witness(
             deployment, client, request_json=request_json, sleep=sleep)
         profile_details = {"finality_source": "eth_getBlockByNumber(finalized)",
@@ -1974,9 +2257,9 @@ def collect_finalized_events(
         if not _has_contract_code(facets_code):
             raise OnchainRpcError("discovery_facets_contract_code_missing")
         observed_code_hashes["facets"] = "0x" + keccak256(_hex_bytes(facets_code, field="facets_code")).hex()
-    if deployment.registry_version not in {1, 2}:
+    if deployment.registry_version not in {1, 2, 3}:
         raise OnchainRpcError("registry_version_unsupported")
-    if deployment.registry_version == 2:
+    if deployment.registry_version in {2, 3}:
         if storage_scope != "same_finalized_block":
             raise OnchainRpcError("registry_v2_finalized_state_required")
         if not deployment.runtime_code_hash or not deployment.deployment_block_hash:
@@ -2003,7 +2286,8 @@ def collect_finalized_events(
     facets_verification = checkpoint.get("facets_deployment_verification") if checkpoint else None
     category_logs: list[dict[str, Any]] | None = None
     v2_hints, v2_facets, v2_active_count = set(), {}, 0
-    if deployment.registry_version == 2:
+    v3_records: dict[str, dict[str, Any]] = {}
+    if deployment.registry_version in {2, 3}:
         seed = str(record_candidate_seed or secrets.token_hex(32))
         record_candidate_seed = seed
         limit = MAX_RECORD_CANDIDATES if record_candidate_limit is None else int(record_candidate_limit)
@@ -2015,15 +2299,35 @@ def collect_finalized_events(
                 finalized_number=finalized_number, chunk_size=chunk_size, rpc_profile=rpc_profile,
                 lifecycle={}, category_hash_groups=[], category_logs=[])
             facets_verification = descriptor["deployment_verification"]
-        logs, v2_hints, v2_facets, v2_active_count = _v2_storage_candidates(client,
-            deployment=deployment, registry_address=registry_address, block_selector=state_selector,
-            finalized_number=finalized_number, finalized_hash=finalized_hash,
-            finalized_timestamp=finalized_timestamp, seed=seed, limit=limit,
-            preferred_ids=preferred_record_ids or set(), preferred_domains=preferred_domain_hashes or set(),
-            category_groups=category_hash_groups or [])
+        if deployment.registry_version == 3:
+            logs, v2_hints, v2_facets, v2_active_count, v3_records = _v3_storage_candidates(
+                client,
+                deployment=deployment,
+                registry_address=registry_address,
+                block_selector=state_selector,
+                finalized_number=finalized_number,
+                finalized_hash=finalized_hash,
+                finalized_timestamp=finalized_timestamp,
+                seed=seed,
+                limit=limit,
+                preferred_ids=preferred_record_ids or set(),
+                preferred_domains=preferred_domain_hashes or set(),
+                category_groups=category_hash_groups or [],
+            )
+        else:
+            logs, v2_hints, v2_facets, v2_active_count = _v2_storage_candidates(client,
+                deployment=deployment, registry_address=registry_address, block_selector=state_selector,
+                finalized_number=finalized_number, finalized_hash=finalized_hash,
+                finalized_timestamp=finalized_timestamp, seed=seed, limit=limit,
+                preferred_ids=preferred_record_ids or set(), preferred_domains=preferred_domain_hashes or set(),
+                category_groups=category_hash_groups or [])
         blocks = {finalized_number: finalized}
         category_logs = []
-        cache_diagnostics = {"status": "disabled", "reason": "v2_storage_enumeration", "scanned_ranges": []}
+        cache_diagnostics = {
+            "status": "disabled",
+            "reason": f"v{deployment.registry_version}_storage_enumeration",
+            "scanned_ranges": [],
+        }
     elif rpc_profile == RPC_PROFILE_MYOTIS:
         # Preserve the receipt-root-verified Myotis full-index path.
         logs = _collect_logs(client, registry_address=registry_address, from_block=scan_start,
@@ -2063,7 +2367,7 @@ def collect_finalized_events(
                 raise OnchainRpcError("rpc_log_block_hash_mismatch")
             block_verification = "rpc_canonical_block_header"
         event = {
-            **({"projection_origin": "finalized_storage"} if deployment.registry_version == 2 else {}),
+            **({"projection_origin": "finalized_storage"} if deployment.registry_version in {2, 3} else {}),
             "event": spec.name,
             "block_number": block_number,
             "block_hash": log_block_hash,
@@ -2193,9 +2497,46 @@ def collect_finalized_events(
             admissions[record_id] = {"eligible": admitted, "entity_id": entity, "expires_at": expiry,
                 "bond_base_units": str(bond), "registry_version": 2, "block_number": state_block,
                 "registry_address": registry_address, "runtime_code_hash": deployment.runtime_code_hash}
-        # Indexed records may expire without a transaction. Exclude them before
-        # selection so eligible reserve draws backfill within the same budget;
-        # exhausted samples require keeper pruning, never an unbounded scan.
+        scoped_pool = [item for item in active_pool if admissions[item[0]]["eligible"]]
+    elif deployment.registry_version == 3:
+        eligible_sel = "0x" + keccak256(b"isEligible(bytes32)").hex()[:8]
+        entity_sel = "0x" + keccak256(b"entity(bytes32)").hex()[:8]
+        for record_id, _state in active_pool:
+            raw_elig = _hex_bytes(
+                client.call("eth_call", [{"to": registry_address, "data": _encode_call(eligible_sel, record_id)}, state_selector]),
+                field="v3_is_eligible",
+            )
+            if len(raw_elig) != 32 or int.from_bytes(raw_elig, "big") not in {0, 1}:
+                raise OnchainRpcError("registry_admission_invalid")
+            admitted = int.from_bytes(raw_elig, "big") == 1
+            rec_meta = v3_records.get(record_id)
+            if rec_meta is None:
+                rec_meta = _decode_v3_record_call(
+                    client.call("eth_call", [{"to": registry_address, "data": _encode_call(RECORD_SELECTOR, record_id)}, state_selector])
+                )
+            ent = _decode_v3_entity_call(
+                client.call("eth_call", [{"to": registry_address, "data": _encode_call(entity_sel, rec_meta["entity_id"])}, state_selector])
+            )
+            if admitted and (
+                rec_meta["entity_id"] == ZERO_ADDRESS_TOPIC
+                or rec_meta["admission_expires_at"] <= finalized_timestamp
+                or ent["banned"]
+                or finalized_timestamp <= ent["quarantined_until"]
+            ):
+                raise OnchainRpcError("registry_admission_invalid")
+            admissions[record_id] = {
+                "eligible": admitted,
+                "entity_id": rec_meta["entity_id"],
+                "expires_at": rec_meta["admission_expires_at"],
+                "rail_mask": rec_meta["rail_mask"],
+                "erc8004_agent_id": ent["erc8004_agent_id"],
+                "quarantined_until": ent["quarantined_until"],
+                "banned": ent["banned"],
+                "registry_version": 3,
+                "block_number": state_block,
+                "registry_address": registry_address,
+                "runtime_code_hash": deployment.runtime_code_hash,
+            }
         scoped_pool = [item for item in active_pool if admissions[item[0]]["eligible"]]
     selection_mode = "query_seeded_sample"
     if preferred_ids or preferred_domains:
@@ -2313,7 +2654,7 @@ def collect_finalized_events(
                 _verify_contract_storage(client, registry_address=registry_address,
                     block_selector=state_selector, state_block=state_block,
                     finalized_block=finalized_number, scope=storage_scope, rpc_profile=rpc_profile,
-                    lifecycle={record_id: state})
+                    lifecycle={record_id: state}, registry_version=deployment.registry_version)
             except OnchainRpcError as exc:
                 if rpc_profile == RPC_PROFILE_MYOTIS or exc.code.startswith("registry_v2_witness_"):
                     raise
@@ -2360,7 +2701,7 @@ def collect_finalized_events(
         cache_diagnostics["general_requests"] = budget.general_requests_used
         cache_diagnostics["history_transport_requests"] = budget.history_requests_used
     return {
-        **({"projection_origin": "finalized_storage"} if deployment.registry_version == 2 else {}),
+        **({"projection_origin": "finalized_storage"} if deployment.registry_version in {2, 3} else {}),
         "schema": CONTRACT_EVENTS_SCHEMA,
         "implementation": DIRECT_RPC_IMPLEMENTATION,
         "completeness_authority": "rpc_asserted_complete",
@@ -2392,9 +2733,9 @@ def collect_finalized_events(
         "admission_verification": admission_verification,
         "record_selection": {
             "schema": "agentcart.onchain_registry_candidate_selection.v1",
-            "algorithm": "sha256-rejection-sparse-fisher-yates" if deployment.registry_version == 2 else "sha256-query-seeded-record-id-sample",
+            "algorithm": "sha256-rejection-sparse-fisher-yates" if deployment.registry_version in {2, 3} else "sha256-query-seeded-record-id-sample",
             "seed_sha256": hashlib.sha256(seed.encode("utf-8")).hexdigest(),
-            "active_candidate_count": v2_active_count if deployment.registry_version == 2 else len(active_pool),
+            "active_candidate_count": v2_active_count if deployment.registry_version in {2, 3} else len(active_pool),
             "selection_scope_count": len(scoped_pool),
             "selection_mode": selection_mode,
             "candidate_limit": attempt_limit,

@@ -2,10 +2,10 @@
 Contributors: agentcart
 Tags: woocommerce, agents, checkout, machine-payments, mpp
 Requires at least: 6.4
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.1
 Requires Plugins: woocommerce
-Stable tag: 1.25.2
+Stable tag: 1.26.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -311,6 +311,26 @@ refunds, cancellation history, payment verification metadata, and product-level
 AgentCart metadata so merchants retain their commerce audit trail.
 
 == Changelog ==
+
+= 1.26.0 =
+* Rename repository references from `agentcart-tempo-shopbridge` to
+  `agentcart-shopbridge` to reflect multi-rail, chain-neutral agent commerce.
+* Add Base Mainnet (`eip155:8453`) and EURC support alongside Base Sepolia USDC
+  for x402 v2 exact payments, enabling EUR WooCommerce stores to settle EURC on
+  Base with Circle's exact EIP-712 domains.
+* Add optional V3 `OrderEscrowV3` contract configuration (`AGENTCART_X402_ESCROW_CONTRACT`)
+  so x402 checkouts settle into delivery-gated escrow with automatic unshipped
+  refunds and verified `EscrowCreated` event checks.
+* Introduce modular V3 smart contracts (`MerchantRegistryV3`,
+  `MerchantStakingAndDisputesV3`, `OrderEscrowV3`, `DiscoveryIndexV3`), ADR 0013,
+  Foundry Base deployment script, and V3 finalized-storage discovery with
+  category/region buckets and inline `railMask` filtering in the buyer skill.
+* Security hardening across the WooCommerce plugin, gateway, verifiers, and V2
+  registry contract: fix order-status auth bypass/IDOR, case-insensitive Tempo
+  replay protection, single-use quote/approval enforcement across all rails,
+  gateway SSRF/XSS/CSP hardening, MySQL hold-expiry timezone safety, full-refund
+  status preservation, V2 quarantine/appeal/threshold/ERC-20 fixes, and
+  WooCommerce HPOS compatibility declaration.
 
 = 1.25.2 =
 * No plugin code changes. The Helm chart now passes the Stripe profile id to

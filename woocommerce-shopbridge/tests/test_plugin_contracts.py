@@ -436,7 +436,7 @@ class ShopBridgePluginContractTests(unittest.TestCase):
         self.assertIn("set_transient", client_limiter_body)
         self.assertIn("rate_limit_client_key_from_server", key_body)
         self.assertIn("REMOTE_ADDR", server_key_body)
-        self.assertIn("HTTP_USER_AGENT", server_key_body)
+        self.assertNotIn("HTTP_USER_AGENT", server_key_body)
         self.assertNotIn("x-forwarded-for", server_key_body)
         self.assertIn("/.well-known/agentcart.json", well_known_bucket_body)
         self.assertIn("'registry'", well_known_bucket_body)
@@ -1087,7 +1087,7 @@ class ShopBridgePluginContractTests(unittest.TestCase):
         self.assertIn("enforce_signed_request_policy($request, 'order_status')", status_body)
         self.assertIn("enforce_signed_request_policy($request, 'refund')", refund_body)
         self.assertIn("enforce_signed_request_policy($request, 'cancellation')", cancellation_body)
-        self.assertIn("signed_request_verified($request)", status_body)
+        self.assertNotIn("signed_request_verified($request)", status_body)
         self.assertNotIn("signed_request_verified($request)", refund_body + cancellation_body)
         self.assertIn("has_valid_merchant_token($request)", refund_body + cancellation_body)
 

@@ -4,13 +4,67 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
-import { createPublicClient, http as transport, keccak256, TransactionReceiptNotFoundError } from 'viem';
-import { baseSepolia } from 'viem/chains';
+import { createPublicClient, encodeAbiParameters, http as transport, keccak256, TransactionReceiptNotFoundError } from 'viem';
+import { base, baseSepolia } from 'viem/chains';
 import { ensureSQLiteReplayStore, runSqlite, sqlString as q, replayReferenceHash, normalizeReplayMetadata } from './verifier-sqlite-replay-store.mjs';
 
 export const X402_NETWORK = 'eip155:84532';
 export const X402_ASSET = '0x036CbD53842c5426634e7929541eC2318f3dCF7e';
+export const X402_NETWORKS = Object.freeze({
+  'eip155:84532': Object.freeze({
+    network: 'eip155:84532',
+    chainId: 84532,
+    chain: baseSepolia,
+    defaultRpc: 'https://sepolia.base.org',
+    assets: Object.freeze([
+      Object.freeze({
+        asset: '0x036cbd53842c5426634e7929541ec2318f3dcf7e',
+        symbol: 'USDC',
+        eip712_name: 'USDC',
+        eip712_version: '2',
+        decimals: 6,
+        currency: 'USD',
+      }),
+      Object.freeze({
+        asset: '0x808456652fdb597867f38412077a9182bf77359f',
+        symbol: 'EURC',
+        eip712_name: 'EURC',
+        eip712_version: '2',
+        decimals: 6,
+        currency: 'EUR',
+      }),
+    ]),
+  }),
+  'eip155:8453': Object.freeze({
+    network: 'eip155:8453',
+    chainId: 8453,
+    chain: base,
+    defaultRpc: 'https://mainnet.base.org',
+    assets: Object.freeze([
+      Object.freeze({
+        asset: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+        symbol: 'USDC',
+        eip712_name: 'USD Coin',
+        eip712_version: '2',
+        decimals: 6,
+        currency: 'USD',
+      }),
+      Object.freeze({
+        asset: '0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42',
+        symbol: 'EURC',
+        eip712_name: 'EURC',
+        eip712_version: '2',
+        decimals: 6,
+        currency: 'EUR',
+      }),
+    ]),
+  }),
+});
 export const AUTHORIZATION_USED_TOPIC = '0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5';
+export const ESCROW_CREATED_TOPIC = keccak256(
+  Buffer.from('EscrowCreated(bytes32,bytes32,bytes32,bytes32,address,address,address,uint256,uint16,uint64)', 'utf8'),
+).toLowerCase();
+const ESCROW_NONCE_DOMAIN = keccak256(Buffer.from('AGENTCART_V3_EIP3009_NONCE', 'utf8'));
 export const X402_GLOBAL_BUDGET_MS = 12000;
 const VERIFY_BUDGET_MS = 2500;
 const CONFIRM_BUDGET_MS = 1500;
@@ -50,13 +104,49 @@ export function x402AuthorizationNonce(quoteHash, paymentContractHash, resourceU
   ])).toLowerCase();
 }
 
+export function x402EscrowAuthorizationNonce(chainId, escrowContract, params) {
+  if (!Number.isInteger(Number(chainId)) || !address(escrowContract)
+      || !hash(params?.recordId) || !hash(params?.orderHash)
+      || !address(params?.token) || !address(params?.buyer) || !address(params?.merchantPayout)) {
+    fail('x402_authorization_binding_invalid');
+  }
+  return keccak256(encodeAbiParameters(
+    [
+      { type: 'bytes32' }, { type: 'uint256' }, { type: 'address' },
+      { type: 'bytes32' }, { type: 'bytes32' }, { type: 'address' },
+      { type: 'address' }, { type: 'address' }, { type: 'uint256' }, { type: 'uint64' },
+    ],
+    [
+      ESCROW_NONCE_DOMAIN, BigInt(chainId), escrowContract,
+      params.recordId, params.orderHash, params.token,
+      params.buyer, params.merchantPayout, BigInt(params.amount), BigInt(params.shipByDeadline),
+    ],
+  )).toLowerCase();
+}
+
+export function x402NetworkSpec(network = X402_NETWORK) {
+  return Object.hasOwn(X402_NETWORKS, network) ? X402_NETWORKS[network] : null;
+}
+
+export function x402AssetSpec(network, assetAddress) {
+  const spec = x402NetworkSpec(network);
+  if (!spec) return null;
+  const normalized = address(assetAddress);
+  if (!normalized) return null;
+  return spec.assets.find(item => item.asset === normalized) || null;
+}
+
 export function x402Config(env = process.env) {
   const mode = env.AGENTCART_X402_MODE || 'disabled';
+  const network = env.AGENTCART_X402_NETWORK || X402_NETWORK;
+  const networkSpec = x402NetworkSpec(network);
+  const rawEscrow = String(env.AGENTCART_X402_ESCROW_CONTRACT || '').trim();
   return {
     mode: ['disabled', 'settle'].includes(mode) ? mode : 'invalid',
-    network: env.AGENTCART_X402_NETWORK || X402_NETWORK,
+    network,
     facilitator: env.AGENTCART_X402_FACILITATOR_URL || 'https://x402.org/facilitator',
-    rpc: env.AGENTCART_X402_RPC_URL || 'https://sepolia.base.org',
+    rpc: env.AGENTCART_X402_RPC_URL || networkSpec?.defaultRpc || 'https://sepolia.base.org',
+    escrowContract: rawEscrow ? (address(rawEscrow) || 'invalid') : '',
     confirmations: Number(env.AGENTCART_X402_CONFIRMATIONS || 1),
     timeout: Number(env.AGENTCART_X402_FACILITATOR_TIMEOUT_MS || 7000),
     allowPrivate: env.AGENTCART_X402_ALLOW_PRIVATE_URLS === 'true',
@@ -68,7 +158,8 @@ export function x402MissingConfig(config, enabled) {
   const missing = [];
   if (!enabled) return missing;
   if (config.mode !== 'settle') missing.push('AGENTCART_X402_MODE');
-  if (config.network !== X402_NETWORK) missing.push('AGENTCART_X402_NETWORK');
+  if (!x402NetworkSpec(config.network)) missing.push('AGENTCART_X402_NETWORK');
+  if (config.escrowContract === 'invalid') missing.push('AGENTCART_X402_ESCROW_CONTRACT');
   if (!Number.isInteger(config.confirmations) || config.confirmations < 1) missing.push('AGENTCART_X402_CONFIRMATIONS');
   if (!Number.isInteger(config.timeout) || config.timeout < 100 || config.timeout > 7000) missing.push('AGENTCART_X402_FACILITATOR_TIMEOUT_MS');
   if (config.driver !== 'sqlite') missing.push('AGENTCART_VERIFIER_REPLAY_STORE_DRIVER');
@@ -203,20 +294,29 @@ export function x402Store(db) {
   };
 }
 
-export function x402TrustedRequirements(payload, expected) {
+export function x402TrustedRequirements(payload, expected, configuredNetwork = '') {
   const protocols = payload.quote?.payment_requirements?.protocols || [];
   const protocol = protocols.find(item => item.id === 'x402-compatible') || {};
   const trusted = payload.expected || {};
   const network = trusted.x402_network || protocol.network;
   const asset = trusted.x402_asset || protocol.asset;
   const payTo = trusted.x402_pay_to || protocol.pay_to || protocol.payTo;
-  if (expected.currency.toUpperCase() !== 'USD') fail('x402_currency_unsupported');
-  if (network !== X402_NETWORK || address(asset) !== X402_ASSET.toLowerCase() || !address(payTo)) fail('x402_destination_mismatch');
+  const escrowContract = address(trusted.x402_escrow_contract || protocol.escrow_contract || '');
+  const networkSpec = x402NetworkSpec(network);
+  const assetSpec = x402AssetSpec(network, asset);
+  if (!networkSpec || (configuredNetwork && network !== configuredNetwork) || !assetSpec || !address(payTo)) {
+    fail('x402_destination_mismatch');
+  }
+  if (expected.currency.toUpperCase() !== assetSpec.currency) fail('x402_currency_unsupported');
+  if (escrowContract && address(payTo) !== escrowContract) fail('x402_destination_mismatch');
   const maxTimeoutSeconds = Number(trusted.x402_max_timeout_seconds ?? protocol.max_timeout_seconds ?? 300);
   if (!Number.isInteger(maxTimeoutSeconds) || maxTimeoutSeconds < 30 || maxTimeoutSeconds > 300) fail('x402_requirements_invalid');
+  const atomicScale = 10n ** BigInt(assetSpec.decimals - 2);
+  const extra = { name: assetSpec.eip712_name, version: assetSpec.eip712_version };
+  if (escrowContract) extra.escrowContract = escrowContract;
   const built = {
-    scheme: 'exact', network, amount: (BigInt(expected.amountCents) * 10000n).toString(),
-    asset, payTo, maxTimeoutSeconds, extra: { name: 'USDC', version: '2' },
+    scheme: 'exact', network, amount: (BigInt(expected.amountCents) * atomicScale).toString(),
+    asset, payTo, maxTimeoutSeconds, extra,
   };
   if (trusted.x402_amount !== undefined && String(trusted.x402_amount) !== built.amount) fail('x402_requirements_invalid');
   if (trusted.x402_payment_requirements && !isDeepStrictEqual(trusted.x402_payment_requirements, built)) fail('x402_requirements_invalid');
@@ -224,10 +324,12 @@ export function x402TrustedRequirements(payload, expected) {
 }
 function bindings(payload, expected, requirements) {
   const receipt = payload.payment_receipt || {};
+  const assetSpec = x402AssetSpec(requirements.network, requirements.asset);
+  const expectedCurrency = assetSpec ? assetSpec.currency : expected.currency.toUpperCase();
   const binding = {
     network: requirements.network, asset: requirements.asset, pay_to: requirements.payTo,
     amount: requirements.amount, quote_hash: expected.quoteHash,
-    payment_contract_hash: expected.paymentContractHash, currency: 'USD', amount_cents: expected.amountCents,
+    payment_contract_hash: expected.paymentContractHash, currency: expectedCurrency, amount_cents: expected.amountCents,
   };
   for (const [key, value] of Object.entries(binding)) {
     const actual = receipt[key];
@@ -253,26 +355,46 @@ function bindings(payload, expected, requirements) {
   const resourceUrl = payload.quote?.payment_requirements?.checkout_endpoint;
   if (typeof resourceUrl !== 'string' || !resourceUrl
       || (paymentPayload.resource !== undefined && paymentPayload.resource?.url !== resourceUrl)) fail('x402_resource_mismatch');
-  if (authorization.nonce !== x402AuthorizationNonce(expected.quoteHash, expected.paymentContractHash, resourceUrl)) fail('x402_authorization_nonce_mismatch');
+  const escrowContract = address(requirements.extra?.escrowContract || '');
+  const escrowParams = receipt.x402_escrow_params || paymentPayload.payload?.escrowParams;
+  if (escrowContract && escrowParams) {
+    const netSpec = x402NetworkSpec(requirements.network);
+    const expectedEscrowNonce = x402EscrowAuthorizationNonce(netSpec.chainId, escrowContract, {
+      ...escrowParams,
+      token: requirements.asset,
+      buyer: authorization.from,
+      amount: requirements.amount,
+    });
+    if (authorization.nonce.toLowerCase() !== expectedEscrowNonce) fail('x402_authorization_nonce_mismatch');
+  } else if (authorization.nonce.toLowerCase() !== x402AuthorizationNonce(expected.quoteHash, expected.paymentContractHash, resourceUrl)) {
+    fail('x402_authorization_nonce_mismatch');
+  }
   binding.asset = address(binding.asset);
   binding.pay_to = address(binding.pay_to);
-  return { paymentPayload, authorization, binding };
+  if (escrowContract) binding.escrow_contract = escrowContract;
+  return { paymentPayload, authorization, binding, escrowContract, escrowParams };
 }
 const stateAbi = [{ type: 'function', name: 'authorizationState', stateMutability: 'view', inputs: [{ type: 'address', name: 'authorizer' }, { type: 'bytes32', name: 'nonce' }], outputs: [{ type: 'bool' }] }];
 const authorizationEvent = { type: 'event', name: 'AuthorizationUsed', inputs: [{ name: 'authorizer', type: 'address', indexed: true }, { name: 'nonce', type: 'bytes32', indexed: true }] };
 export function createX402Verifier(config) {
   const inflight = new Map();
   const supported = { checked: null, confirmed: null };
+  const activeNetworkSpec = x402NetworkSpec(config.network) || X402_NETWORKS[X402_NETWORK];
   const capability = enabled => ({
     schema: 'agentcart.verifier_x402_capability.v1', mode: config.mode,
     configured: enabled && x402MissingConfig(config, enabled).length === 0,
     x402_version: 2, scheme: 'exact', asset_transfer_method: 'eip3009',
     networks: [{
-      network: X402_NETWORK, chain_id: 84532, rpc_url_configured: Boolean(config.rpc), confirmations: config.confirmations,
-      assets: [{ asset: X402_ASSET.toLowerCase(), symbol: 'USDC', eip712_name: 'USDC', eip712_version: '2', decimals: 6, currency: 'USD' }],
+      network: activeNetworkSpec.network, chain_id: activeNetworkSpec.chainId,
+      rpc_url_configured: Boolean(config.rpc), confirmations: config.confirmations,
+      assets: activeNetworkSpec.assets.map(item => ({ ...item })),
     }],
+    escrow_v3: {
+      configured: Boolean(config.escrowContract && config.escrowContract !== 'invalid'),
+      contract: config.escrowContract && config.escrowContract !== 'invalid' ? config.escrowContract : null,
+    },
     facilitator: { url: config.facilitator, auth: 'none', supported_checked_at: supported.checked, supported_kind_confirmed: supported.confirmed },
-    refunds: 'unsupported',
+    refunds: config.escrowContract && config.escrowContract !== 'invalid' ? 'escrow_v3_auto_refund' : 'unsupported',
   });
   async function refresh() {
     if (supported.checked && Date.now() - Date.parse(supported.checked) < 600000) return;
@@ -280,7 +402,7 @@ export function createX402Verifier(config) {
       const response = await x402Fetch(`${config.facilitator.replace(/\/$/, '')}/supported`, { timeout: Math.min(config.timeout, VERIFY_BUDGET_MS), allowPrivate: config.allowPrivate });
       if (!response.ok) throw new Error('supported failed');
       const data = await response.json();
-      supported.confirmed = data.kinds?.some(kind => kind.x402Version === 2 && kind.scheme === 'exact' && kind.network === X402_NETWORK) === true;
+      supported.confirmed = data.kinds?.some(kind => kind.x402Version === 2 && kind.scheme === 'exact' && kind.network === activeNetworkSpec.network) === true;
     } catch {
       supported.confirmed = false;
     }
@@ -288,10 +410,11 @@ export function createX402Verifier(config) {
   }
   async function payment(payload, expected, deadline = Date.now() + X402_GLOBAL_BUDGET_MS) {
     if (config.mode !== 'settle') fail('x402_rail_disabled', 503);
-    const requirements = x402TrustedRequirements(payload, expected);
+    const requirements = x402TrustedRequirements(payload, expected, activeNetworkSpec.network);
     const bound = bindings(payload, expected, requirements);
     const a = bound.authorization;
-    const key = `${X402_NETWORK}:${X402_ASSET.toLowerCase()}:${address(a.from)}:${a.nonce}`;
+    const assetAddress = address(requirements.asset);
+    const key = `${requirements.network}:${assetAddress}:${address(a.from)}:${a.nonce.toLowerCase()}`;
     const store = x402Store(config.db);
     const prior = store.get(key);
     if (prior && prior.binding_json !== canonical(bound.binding)) fail('x402_authorization_binding_conflict', 409);
@@ -311,7 +434,9 @@ export function createX402Verifier(config) {
   }
   async function execute(store, key, prior, requirements, bound, expected, deadline) {
     const owner = crypto.randomUUID();
-    const { paymentPayload, authorization: a, binding } = bound;
+    const { paymentPayload, authorization: a, binding, escrowContract } = bound;
+    const assetAddress = address(requirements.asset);
+    const expectedEscrow = escrowContract || (config.escrowContract && config.escrowContract !== 'invalid' && address(requirements.payTo) === config.escrowContract ? config.escrowContract : '');
     let phaseDeadline = deadline;
     const remaining = max => {
       const ms = Math.min(max, deadline - Date.now(), phaseDeadline - Date.now());
@@ -319,20 +444,21 @@ export function createX402Verifier(config) {
       return ms;
     };
     const client = createPublicClient({
-      chain: baseSepolia,
+      chain: activeNetworkSpec.chain,
       transport: transport(config.rpc, {
         retryCount: 0, timeout: CONFIRM_BUDGET_MS,
         fetchFn: (url, options) => x402Fetch(url, { ...options, timeout: remaining(CONFIRM_BUDGET_MS), allowPrivate: config.allowPrivate }),
       }),
     });
-    function finalize(tx) {
-      const settle = { success: true, transaction: tx.toLowerCase(), network: X402_NETWORK, payer: address(a.from) };
+    function finalize(tx, escrowId = null) {
+      const settle = { success: true, transaction: tx.toLowerCase(), network: requirements.network, payer: address(a.from) };
       return store.finalize(key, {
-        ok: true, rail: 'x402-compatible', provider: 'x402', amount_cents: expected.amountCents, currency: 'USD',
+        ok: true, rail: 'x402-compatible', provider: 'x402', amount_cents: expected.amountCents, currency: binding.currency,
         quote_hash: expected.quoteHash, payment_contract_hash: expected.paymentContractHash,
-        network: X402_NETWORK, asset: X402_ASSET.toLowerCase(), pay_to: address(requirements.payTo),
+        network: requirements.network, asset: assetAddress, pay_to: address(requirements.payTo),
         amount: requirements.amount, payer_address: address(a.from), transaction_reference: settle.transaction,
         settlement_reference: settle.transaction, real_settlement_verified: true,
+        ...(expectedEscrow ? { escrow_contract: expectedEscrow, escrow_id: escrowId } : {}),
         x402_settle_response: settle, payment_response_header: 'PAYMENT-RESPONSE',
         payment_response_header_value: Buffer.from(JSON.stringify(settle)).toString('base64'),
       });
@@ -360,21 +486,42 @@ export function createX402Verifier(config) {
       try {
         const receipt = await minedReceipt(tx, wait);
         const logs = receipt.logs || [];
-        const auth = logs.some(log => address(log.address) === X402_ASSET.toLowerCase()
+        const auth = logs.some(log => address(log.address) === assetAddress
           && log.topics?.[0]?.toLowerCase() === AUTHORIZATION_USED_TOPIC
-          && log.topics?.[1]?.toLowerCase() === topicAddress(a.from) && log.topics?.[2]?.toLowerCase() === a.nonce);
+          && log.topics?.[1]?.toLowerCase() === topicAddress(a.from) && log.topics?.[2]?.toLowerCase() === a.nonce.toLowerCase());
         // A facilitator's transaction alone is not evidence about this nonce.
         if (!auth) unconfirmed();
-        const transfer = logs.some(log => address(log.address) === X402_ASSET.toLowerCase()
+        const transfer = logs.some(log => address(log.address) === assetAddress
           && log.topics?.[0]?.toLowerCase() === TRANSFER_TOPIC
           && log.topics?.[1]?.toLowerCase() === topicAddress(a.from)
           && log.topics?.[2]?.toLowerCase() === topicAddress(requirements.payTo)
           && /^0x[\da-f]+$/i.test(log.data) && BigInt(log.data) === BigInt(requirements.amount));
+        let escrowId = null;
+        if (expectedEscrow) {
+          const escrowLog = logs.find(log => address(log.address) === expectedEscrow
+            && log.topics?.[0]?.toLowerCase() === ESCROW_CREATED_TOPIC
+            && typeof log.topics?.[1] === 'string' && hash(log.topics[1])
+            && typeof log.data === 'string' && log.data.length >= 2 + 64 * 5);
+          if (!escrowLog) {
+            store.failed(key, 'x402_escrow_event_missing');
+            fail('x402_escrow_event_missing');
+          }
+          // Non-indexed EscrowCreated data layout: orderHash(0), token(1), buyer(2), merchantPayout(3), totalAmount(4)
+          const raw = escrowLog.data.slice(2);
+          const logToken = `0x${raw.slice(64 + 24, 128)}`.toLowerCase();
+          const logBuyer = `0x${raw.slice(128 + 24, 192)}`.toLowerCase();
+          const logAmount = BigInt(`0x${raw.slice(256, 320)}`);
+          if (logToken !== assetAddress || logBuyer !== address(a.from) || logAmount !== BigInt(requirements.amount)) {
+            store.failed(key, 'x402_escrow_event_mismatch');
+            fail('x402_escrow_event_mismatch');
+          }
+          escrowId = escrowLog.topics[1].toLowerCase();
+        }
         if (receipt.status !== 'success' || !transfer) {
           store.failed(key, 'x402_settlement_transfer_missing');
           fail('x402_settlement_transfer_missing');
         }
-        return finalize(tx);
+        return finalize(tx, escrowId);
       } finally {
         phaseDeadline = deadline;
       }
@@ -389,7 +536,7 @@ export function createX402Verifier(config) {
           // Receipt may still be pending; search the nonce rather than trusting the facilitator hash.
         }
       }
-      const used = await client.readContract({ address: X402_ASSET, abi: stateAbi, functionName: 'authorizationState', args: [a.from, a.nonce] });
+      const used = await client.readContract({ address: assetAddress, abi: stateAbi, functionName: 'authorizationState', args: [a.from, a.nonce] });
       if (!used) {
         const latest = await client.getBlockNumber({ cacheTime: 0 });
         const depth = BigInt(config.confirmations);
@@ -398,7 +545,7 @@ export function createX402Verifier(config) {
         const confirmedBlock = await client.getBlock({ blockNumber: confirmedBlockNumber });
         if (confirmedBlock.timestamp >= BigInt(current.valid_before)) {
           const usedAtConfirmedBlock = await client.readContract({
-            address: X402_ASSET, abi: stateAbi, functionName: 'authorizationState',
+            address: assetAddress, abi: stateAbi, functionName: 'authorizationState',
             args: [a.from, a.nonce], blockNumber: confirmedBlockNumber,
           });
           if (usedAtConfirmedBlock) unconfirmed();
@@ -413,7 +560,7 @@ export function createX402Verifier(config) {
         remaining(CONFIRM_BUDGET_MS);
         const end = cursor + LOG_CHUNK_BLOCKS - 1n < latest ? cursor + LOG_CHUNK_BLOCKS - 1n : latest;
         const logs = await client.getLogs({
-          address: X402_ASSET, fromBlock: cursor, toBlock: end, event: authorizationEvent,
+          address: assetAddress, fromBlock: cursor, toBlock: end, event: authorizationEvent,
           args: { authorizer: a.from, nonce: a.nonce },
         });
         if (logs.length) {
@@ -459,14 +606,17 @@ export function createX402Verifier(config) {
     }
     let acquired = false;
     try {
+      if (await client.getChainId() !== activeNetworkSpec.chainId) fail('x402_rpc_chain_mismatch', 502);
       // Capture a fixed chain reference before any possible submission.
       const op = prior || store.reserve(key, binding, Number(a.validBefore), await client.getBlockNumber({ cacheTime: 0 }));
+      let previousLease = Boolean(op.lease || op.transaction_hash);
       acquired = store.acquire(key, owner);
       if (!acquired) {
         while (Date.now() < deadline - 500) {
           const current = store.get(key);
           if (current.state === 'settled') return JSON.parse(current.result_json);
           if (current.state === 'failed') fail(JSON.parse(current.result_json).reason, 409);
+          if (current.lease || current.transaction_hash) previousLease = true;
           const resolved = await reconcile();
           if (resolved) return resolved;
           if (store.acquire(key, owner)) {
@@ -477,7 +627,8 @@ export function createX402Verifier(config) {
         }
         if (!acquired) unconfirmed();
       }
-      const previouslySubmitted = Boolean(op.lease);
+      const latest = store.get(key) || op;
+      const previouslySubmitted = Boolean(previousLease || latest.transaction_hash);
       if (previouslySubmitted) {
         const resolved = await reconcile();
         if (resolved) return resolved;
@@ -490,7 +641,7 @@ export function createX402Verifier(config) {
       const recovered = await verify(previouslySubmitted);
       if (recovered) return recovered;
       const settled = await settle();
-      if (settled?.success === true && settled.network === X402_NETWORK
+      if (settled?.success === true && settled.network === requirements.network
           && (!settled.payer || address(settled.payer) === address(a.from)) && hash(settled.transaction)) {
         try {
           return await confirm(settled.transaction, { wait: true });

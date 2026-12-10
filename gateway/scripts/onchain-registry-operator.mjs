@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
 import process from "node:process";
+import fs from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 import {
   createPublicClient,
@@ -409,7 +411,7 @@ async function assertMerchantPlanPrecondition(publicClient, deployment, prepared
       blockNumber: finalizedBlock.number,
     }),
   ]);
-  if (bytes32(computedRecordId, "computed record id") !== prepared.recordId) {
+  if (prepared.operation === "register" && bytes32(computedRecordId, "computed record id") !== prepared.recordId) {
     throw new Error("merchant_plan_record_id_recomputation_mismatch");
   }
   if (writesPaused) throw new Error("merchant_plan_precondition_writes_paused");
@@ -790,7 +792,7 @@ async function main() {
   throw new Error(`unsupported command: ${options.command}`);
 }
 
-if (import.meta.url === new URL(process.argv[1], "file:").href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   main().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

@@ -195,7 +195,7 @@ data:
         <p>This pilot registry lets buyer agents discover ShopBridge merchants from HTTPS domain-bound records.</p>
         <p><a href="/v1/registry/records">Merchant records</a> · <a href="/v1/registry/discovery-index">Category index</a> · <a href="/v1/registry/health">Registry status</a> · <a href="/v1/registry/onchain">Onchain status</a>{{ if .Values.registry.onchainEvents.enabled }} · <a href="/v1/registry/onchain/events">Finalized events</a>{{ end }}</p>
         <p>Install the buyer skill, then ask your agent to discover a ShopBridge merchant:</p>
-        <p><code>npx -y skills@latest add https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/tree/main/gateway/shopbridge-direct-skill -g -y</code></p>
+        <p><code>npx -y skills@latest add https://github.com/GiraeffleAeffle/agentcart-shopbridge/tree/main/gateway/shopbridge-direct-skill -g -y</code></p>
         <p>The Ethereum mainnet and Tempo registry status is reported explicitly by the onchain endpoint. No undeployed contract is presented as live.</p>
         <p>The OCI image registry continues to use <code>/v2/</code>; this discovery service does not handle that path.</p>
       </main>

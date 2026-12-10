@@ -5038,6 +5038,41 @@ class X402GatewayTests(unittest.TestCase):
             self.assertEqual(calls[0][1]["Idempotency-Key"], "retry-x402")
             self.assertTrue(body["payment_receipt"]["real_settlement_verified"])
 
+    def test_single_approval_cannot_be_replayed_for_second_order_and_xss_links_are_stripped(self):
+        self.assertNotIn("<a ", agentcart.link_or_text("javascript:alert(1)", "click"))
+        self.assertIn("<a href=\"https://shop.example/order\"", agentcart.link_or_text("https://shop.example/order", "order"))
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            service = make_service(pathlib.Path(raw_tmp))
+            product_id = service.search_catalog("sencha")["products"][0]["id"]
+            quote = service.create_quote(
+                {
+                    "merchant_id": "demo-tea-shop",
+                    "items": [{"product_id": product_id, "quantity": 1}],
+                    "ship_to": {
+                        "name": "Max",
+                        "address_1": "Torstrasse 1",
+                        "city": "Berlin",
+                        "postal_code": "10119",
+                        "country": "DE",
+                    },
+                }
+            )
+            approval = service.create_approval({"quote_id": quote["id"]})
+            service.state["approvals"][approval["id"]]["state"] = "approved"
+            payload1 = {"quote_id": quote["id"], "approval_id": approval["id"], "idempotency_key": "first-order-key"}
+            raw1 = json.dumps(payload1).encode()
+            status, _, challenge_body = service.checkout(payload1, {}, raw1)
+            self.assertEqual(status, 402)
+            auth = challenge_body["demo_authorization"]
+            status, _, created = service.checkout(payload1, {"authorization": auth}, raw1)
+            self.assertEqual(status, 201)
+            self.assertTrue(created["order"]["id"])
+
+            # Replaying the exact same approval/quote with a new idempotency key must be rejected.
+            payload2 = {"quote_id": quote["id"], "approval_id": approval["id"], "idempotency_key": "second-order-key"}
+            with self.assertRaises(agentcart.Conflict):
+                service.checkout(payload2, {}, json.dumps(payload2).encode())
+
 
 if __name__ == "__main__":
     unittest.main()

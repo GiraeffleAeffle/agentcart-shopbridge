@@ -144,9 +144,10 @@ final class AgentCart_ShopBridge_Checkout_Store {
 
     private static function has_native_rows($order, $expected, $expires_at) {
         global $wpdb;
+        $remaining_seconds = max(1, strtotime((string) $expires_at) - time() - 5);
         foreach ($expected as $id => $quantity) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Read the actual core reservation at the required expiry, not cached stock.
-            $held = $wpdb->get_var($wpdb->prepare("SELECT stock_quantity FROM {$wpdb->wc_reserved_stock} WHERE order_id=%d AND product_id=%d AND expires >= %s", $order->get_id(), $id, gmdate('Y-m-d H:i:s', strtotime($expires_at))));
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Compare against MySQL NOW() to avoid PHP UTC vs MySQL session-timezone skew.
+            $held = $wpdb->get_var($wpdb->prepare("SELECT stock_quantity FROM {$wpdb->wc_reserved_stock} WHERE order_id=%d AND product_id=%d AND expires >= DATE_ADD(NOW(), INTERVAL %d SECOND)", $order->get_id(), $id, $remaining_seconds));
             if ((float) $held < (float) $quantity) {
                 return false;
             }
@@ -287,13 +288,24 @@ final class AgentCart_ShopBridge_Checkout_Store {
         self::schedule($order->get_id(), 90);
     }
 
-    public static function failure($order, $code, $paid = false) {
+    public static function failure($order, $code, $paid = false, $definitive_rejection = false) {
         if (!$order || !self::started($order)) {
             return;
         }
-        $state = $paid ? 'compensation_required' : (self::verification_attempted($order) ? 'verification_pending' : 'checkout_rejected');
+        $state = $paid ? 'compensation_required' : ((!$definitive_rejection && self::verification_attempted($order)) ? 'verification_pending' : 'checkout_rejected');
         $order->update_meta_data(self::STATE_META, $state);
         $order->update_meta_data('_agentcart_checkout_error', sanitize_key($code));
+        if ($state === 'checkout_rejected') {
+            if (method_exists($order, 'delete_meta_data')) {
+                $order->delete_meta_data('_agentcart_recovery_next_attempt_at');
+            }
+            if (function_exists('wp_next_scheduled') && function_exists('wp_unschedule_event')) {
+                $next = wp_next_scheduled('agentcart_shopbridge_recover_checkout', [intval($order->get_id())]);
+                if ($next) {
+                    wp_unschedule_event($next, 'agentcart_shopbridge_recover_checkout', [intval($order->get_id())]);
+                }
+            }
+        }
         $order->save();
     }
 

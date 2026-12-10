@@ -84,7 +84,7 @@ Install globally for the agent tools detected on your machine:
 
 ```sh
 npx -y skills@latest add \
-  https://github.com/GiraeffleAeffle/agentcart-tempo-shopbridge/tree/main/gateway/shopbridge-direct-skill \
+  https://github.com/GiraeffleAeffle/agentcart-shopbridge/tree/main/gateway/shopbridge-direct-skill \
   -g -y
 ```
 
