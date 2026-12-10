@@ -58,7 +58,9 @@ else
   fi
   wp plugin install /tmp/woocommerce.latest-stable.zip --activate --allow-root
 fi
+wp transient delete _wc_activation_redirect --allow-root >/dev/null 2>&1 || true
 wp plugin activate agentcart-shopbridge --allow-root
+wp plugin is-active agentcart-shopbridge --allow-root
 
 reset_agentcart_demo_state() {
   wp eval "$(cat <<'PHP'
