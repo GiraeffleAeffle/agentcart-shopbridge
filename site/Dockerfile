@@ -6,7 +6,14 @@ RUN python3 build.py --out /out && python3 check.py /out
 
 FROM nginxinc/nginx-unprivileged:stable-alpine@sha256:e2a8fca8aa356d66159aaf8a877a9c126773635adf210503eefaaeaffeed6ad7
 USER root
-RUN apk add --no-cache brotli-libs=1.2.1-r0
+# STAD-229 security release from the deployed state (3afcccc/dfc3bd4): the unused optional nginx modules go before nginx
+# is raised to the current Alpine 3.24 build (as on main since 57685cf, with today's version).
+RUN apk del --no-network \
+    nginx-module-geoip \
+    nginx-module-image-filter \
+    nginx-module-njs \
+    nginx-module-xslt && \
+    apk add --no-cache brotli-libs=1.2.1-r0 nginx=1.30.9-r0
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY nginx/ /etc/nginx/agentcart-site/
 COPY --from=build /out/ /srv/agentcart-site/
