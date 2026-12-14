@@ -1,8 +1,8 @@
 # Live values for the agentcart.eu website (charts/agentcart-site). The operator supplies the
 # HAProxy source CIDRs at deploy time; they are never committed (see charts/agentcart-site/README.md).
 image:
-  # Built from 3afcccc16cff52c87648dcb4b094ebe335ef55c1 by site-image.yml (run 42418924291).
-  digest: sha256:b88db8bef92cfefa1c9db86c26ab11282945c1dbb045934cd1bb761d428aea65
+  # Built from c2a25baf6b7b989ec305838748828cb8473ae024 (deployed release + nginx 1.30.9-r0) by site-image.yml (run 49286983425).
+  digest: sha256:48fc54fa9379725f99e913210fb1dc85ea43ce2878fa692cda783341fa59ad54
 hosts:
   # agentcart.eu and www.agentcart.eu resolve to the cluster ingress since 2026-10-05.
   site:
